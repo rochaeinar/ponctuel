@@ -1,0 +1,23 @@
+# Build output (normally redirected to %LOCALAPPDATA%\PonctuelBuild, see Directory.Build.props)
+bin/
+obj/
+artifacts/
+publish/
+TestResults/
+*.binlog
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini
+~$*
+
+# Local runtime data that must never be committed (tokens, logs, attendance history)
+*.dat
+*.dat.bak
+*.jsonl
+*.log

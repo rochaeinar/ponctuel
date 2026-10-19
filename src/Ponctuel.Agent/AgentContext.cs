@@ -1,0 +1,947 @@
+using System.Diagnostics;
+using Microsoft.Win32;
+using Ponctuel.Core;
+
+namespace Ponctuel.Agent;
+
+/// <summary>
+/// ponctuel-agent: resident in the interactive session (plan §3.2). Witnesses, state machine, marking, notifications,
+/// tray, login window. Every iteration is wrapped so no exception can kill the loop (plan §9 item 2).
+/// </summary>
+sealed class AgentContext : ApplicationContext
+{
+    PonctuelServices _s;
+    DecisionEngine _engine;
+    WitnessPanel _panel;
+    readonly Notifier _notifier;
+    readonly NotifyIcon _tray;
+    readonly PipeServer _pipe;
+    readonly PowerWindow _power;
+    readonly SynchronizationContext _ui;
+    readonly object _engineGate = new();
+    readonly CancellationTokenSource _stop = new();
+    readonly string? _initialUri;
+
+    List<Vote> _votes = [];
+    Dictionary<string, string> _witnessStatus = [];
+    DateTimeOffset _lastWitnessSample = DateTimeOffset.MinValue;
+    DateTimeOffset _lastWitnessLog = DateTimeOffset.MinValue;
+    DateTimeOffset _lastHeartbeat = DateTimeOffset.MinValue;
+    DateTimeOffset _lastReconcile = DateTimeOffset.MinValue;
+    DateTimeOffset _nextDrain = DateTimeOffset.MinValue;
+    List<Mark>? _serverWeek;
+    DateTimeOffset _serverWeekAt = DateTimeOffset.MinValue;
+    int _drainFailures;
+    bool _loginOpen;
+    bool _pokeRequested;
+    bool _closing;
+
+    static readonly int[] DrainBackoffSeconds = [5, 15, 60, 300, 900];
+
+    public AgentContext(string? initialUri)
+    {
+        _initialUri = initialUri;
+        _ui = SynchronizationContext.Current ?? new WindowsFormsSynchronizationContext();
+        _s = new PonctuelServices("agent");
+        _engine = new DecisionEngine(_s.Config, _s.Calendar);
+        _panel = WitnessPanel.CreateDefault(_s.Config, _s.Log, _s.Clock);
+        _notifier = new Notifier(_s.Log);
+        _tray = new NotifyIcon { Visible = true, Text = "Ponctuel", Icon = Icons.For(Icons.Out, _s.Config.DryRun) };
+        _notifier.Fallback += (title, body) => _ui.Post(_ => _tray.ShowBalloonTip(10_000, title, body, ToolTipIcon.Info), null);
+        _tray.MouseClick += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Left) return;
+            if (AuthState.Load(_s.Paths).Status == AuthStatus.LoginRequired) _ = OpenLoginAsync(silent: false);
+            else ShowToday();
+        };
+        BuildMenu();
+        _pipe = new PipeServer(msg => _ui.Post(_ => _ = HandleUriAsync(msg), null));
+        _power = new PowerWindow(OnShutdown, OnSessionEnded);
+        SystemEvents.SessionSwitch += OnSessionSwitch;
+        SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        _s.Sender.Confirmed += OnConfirmed;
+        _s.Sender.Dropped += (p, why) => _notifier.Show("dropped-" + p.Id, $"⚠️ Evento no enviado: {p.Type.Label()} {p.At.ToLocalTime():dd/MM HH:mm}",
+            $"{why}. Revisá con \"ponctuel audit\".", persistent: true, silent: false, new ToastButton("Ver hoy", "ponctuel://status"));
+        _ = RunAsync();
+    }
+
+    // =====================================================================================
+    // Main loop
+    // =====================================================================================
+
+    async Task RunAsync()
+    {
+        try { await StartupAsync(); }
+        catch (Exception ex) { _s.Log.Error("STARTUP_ERROR", ex); }
+        if (_initialUri is not null) await HandleUriAsync(_initialUri);
+
+        while (!_closing)
+        {
+            try { await TickAsync(); }
+            catch (Exception ex) { _s.Log.Error("TICK_ERROR", ex); }
+            for (var waited = 0; waited < _s.Config.TickSeconds * 1000 && !_closing && !_pokeRequested; waited += 250)
+                await Task.Delay(250);
+            _pokeRequested = false;
+        }
+    }
+
+    async Task StartupAsync()
+    {
+        var now = _s.Clock.Now;
+        _s.Log.Rotate();
+        _s.Log.Write("AGENT_START", $"v{HttpFactory.UserAgent}, modo {(_s.Config.DryRun ? "SOMBRA" : "REAL")}, pid {Environment.ProcessId}");
+        Icons.WritePng(_s.Paths.Icon);
+        try { Registration.Register(Application.ExecutablePath, _s.Paths.Icon); }
+        catch (Exception ex) { _s.Log.Error("REGISTER_FAIL", ex); }
+
+        var previousBeat = Heartbeat.Load(_s.Paths);
+        WriteHeartbeat(now, cleanExit: false);
+
+        var auth = AuthState.Load(_s.Paths, _s.Log);
+        if (!_s.Tokens.Exists)
+        {
+            // First run (or after logout): one silent attempt (Entra SSO may just work), then ask the user.
+            _s.Log.Write("AUTH_NO_TOKEN", "no hay sesión guardada: intento silencioso y luego login interactivo");
+            auth.Status = AuthStatus.Recovering;
+            auth.Since ??= now;
+            auth.Reason = "no hay sesión guardada";
+            auth.SilentAttempts = _s.Config.SilentReauthDelayMinutes.Count - 1;
+            auth.NextSilentAttempt = now;
+            auth.Save(_s.Paths);
+            UpdateTray();
+            return;
+        }
+
+        try
+        {
+            var userId = await _s.Sender.EnsureUserIdAsync(_stop.Token);
+            var last = await _s.Api.GetLastEventAsync(userId, _stop.Token);
+            lock (_engineGate) _engine.Reconcile(last?.Type == EventType.CheckIn, last?.At, now);
+            _s.Log.Write("RECONCILE", $"inicio: servidor dice {last?.Type.Wire() ?? "sin eventos"} {last?.At.ToLocalTime():dd/MM HH:mm}");
+            _lastReconcile = now;
+
+            if (GapDetector.Detect(previousBeat, last, now, _s.Config) is { } gap)
+            {
+                new GapLog(_s.Paths).Append(gap);
+                _s.Log.Write("GAP_DETECTED", $"apagado inesperado {gap.From.ToLocalTime():dd/MM HH:mm}–{gap.To.ToLocalTime():HH:mm} con la entrada abierta; no se corrige solo");
+                _notifier.Show("gap", "⚠️ Apagado inesperado con la entrada abierta",
+                    $"Entre {gap.From.ToLocalTime():HH:mm} y {gap.To.ToLocalTime():HH:mm}. Revisá con \"ponctuel fix {gap.From.LocalDateTime:yyyy-MM-dd}\".",
+                    persistent: true, silent: false, new ToastButton("Ver hoy", "ponctuel://status"));
+            }
+            await DrainAsync(force: true);
+            await AuditYesterdayAsync();
+        }
+        catch (Exception ex) { HandleFailure(ex, "inicio"); }
+        UpdateTray();
+    }
+
+    async Task TickAsync()
+    {
+        var now = _s.Clock.Now;
+        await DetectSleepGapAsync(now);
+        var idle = Native.IdleTime();
+        var lastInput = now - idle;
+        var paused = PauseState.Load(_s.Paths).Active(now);
+
+        if (now - _lastWitnessSample >= TimeSpan.FromSeconds(_s.Config.PollIntervalSeconds))
+        {
+            var panel = _panel;
+            var (votes, status) = await Task.Run(() => panel.Sample(new WitnessContext(now, idle), TimeSpan.FromSeconds(8)));
+            _votes = votes;
+            _witnessStatus = status;
+            _lastWitnessSample = now;
+        }
+
+        Decision decision;
+        lock (_engineGate) decision = _engine.Tick(now, lastInput, _votes, paused);
+        await HandleDecisionAsync(decision, now, idle);
+
+        if (now - _lastWitnessLog >= TimeSpan.FromMinutes(1)) LogWitnesses(now, idle);
+        if (now - _lastHeartbeat >= TimeSpan.FromSeconds(30)) WriteHeartbeat(now, cleanExit: false);
+
+        await AuthTickAsync(now);
+        if (_s.Queue.Pending().Count > 0 && now >= _nextDrain) await DrainAsync();
+        if (!_s.Config.DryRun && now - _lastReconcile >= TimeSpan.FromMinutes(5)) await ReconcileAsync(now);
+        await CanaryAsync(now);
+        await NightlyAuditAsync(now);
+        if (now - _serverWeekAt >= TimeSpan.FromMinutes(1)) await RefreshServerWeekAsync(now);
+        NotifyDailyTarget(now);
+        UpdateTray();
+    }
+
+    DateTimeOffset _lastTickAt = DateTimeOffset.MinValue;
+
+    /// <summary>
+    /// Modern Standby does not notify desktop apps of a suspend: the process is simply frozen. A jump in the clock between
+    /// two ticks is the reliable sign; it is handled like a suspend that started at the last tick (plan §4.1).
+    /// </summary>
+    async Task DetectSleepGapAsync(DateTimeOffset now)
+    {
+        var last = _lastTickAt;
+        _lastTickAt = now;
+        if (last == DateTimeOffset.MinValue || now - last < TimeSpan.FromSeconds(_s.Config.SleepGapSeconds)) return;
+        _s.Log.Write("SLEEP_GAP", $"sin ejecutar de {last.LocalDateTime:dd/MM HH:mm:ss} a {now.LocalDateTime:HH:mm:ss} (suspensión / Modern Standby)");
+        _lastReconcile = DateTimeOffset.MinValue;
+        _nextDrain = DateTimeOffset.MinValue;
+        _serverWeekAt = DateTimeOffset.MinValue;
+        Decision d;
+        lock (_engineGate) d = _engine.OnResumeFromGap(now, last);
+        if (d.Kind == DecisionKind.CheckOut) await ExecuteAsync(d, now);
+    }
+
+    // =====================================================================================
+    // Decisions
+    // =====================================================================================
+
+    async Task HandleDecisionAsync(Decision d, DateTimeOffset now, TimeSpan idle)
+    {
+        switch (d.Kind)
+        {
+            case DecisionKind.None:
+                if (d.Code == "WITNESS_VETO")
+                {
+                    _s.Log.Write("WITNESS_VETO", d.Detail);
+                    _notifier.Show("veto", "🎙️ Salida pospuesta", d.Detail, silent: true);
+                }
+                return;
+            case DecisionKind.GraceStart:
+                _s.Log.Write("WITNESS_CHECK", string.Join(" ", _witnessStatus.Select(kv => $"{kv.Key}={kv.Value}")));
+                _s.Log.Write("GRACE_START", d.Detail);
+                _notifier.Show("grace", $"⏳ Vas a marcar salida por inactividad en {_s.Config.GraceWindowSeconds}s",
+                    $"Se registraría con la hora {d.At.ToLocalTime():HH:mm} (último momento de actividad).{Shadow()}",
+                    persistent: true, silent: false,
+                    new ToastButton("Sigo aquí", "ponctuel://stay"), new ToastButton("Marcar ahora", "ponctuel://checkout-now"));
+                return;
+            case DecisionKind.GraceCancel:
+                _s.Log.Write(d.Code, d.Detail);
+                _notifier.Remove("grace");
+                if (d.Code == "WITNESS_VETO") _notifier.Show("veto", "🎙️ Salida pospuesta", d.Detail, silent: true);
+                return;
+            case DecisionKind.Alert:
+                _s.Log.Write(d.Code, d.Detail);
+                _notifier.Show("alert-" + d.Code, "⚠️ Ponctuel", d.Detail, persistent: true, silent: false, new ToastButton("Ver hoy", "ponctuel://status"));
+                return;
+            case DecisionKind.CheckIn or DecisionKind.CheckOut:
+                _notifier.Remove("grace");
+                await ExecuteAsync(d, now);
+                return;
+        }
+    }
+
+    async Task ExecuteAsync(Decision d, DateTimeOffset now, CancellationToken? ct = null)
+    {
+        var type = d.Kind == DecisionKind.CheckIn ? EventType.CheckIn : EventType.CheckOut;
+        _s.Log.Write(d.Code, $"{type.Label()} {d.At.ToLocalTime():HH:mm:ss}: {d.Detail}");
+        lock (_engineGate) _engine.Applied(d, now);
+
+        if (_s.Config.DryRun)
+        {
+            DurableFile.AppendLine(_s.Paths.Shadow, System.Text.Json.JsonSerializer.Serialize(new HistoryRecord
+            {
+                Id = Guid.NewGuid().ToString("N")[..12], Type = type, At = d.At, SentAt = now, Via = "shadow", Origin = "agent", Reason = d.Code,
+            }, Json.Data));
+            _s.Log.Write("DRYRUN", $"habría enviado {type.Label()} {d.At.ToLocalTime():HH:mm:ss}");
+            _notifier.Show("event", $"{(type == EventType.CheckIn ? "✅" : "🚪")} (modo sombra) Habría marcado {type.Label()} — {d.At.ToLocalTime():HH:mm}",
+                $"{d.Detail}. No se envió nada: estás en modo sombra.");
+            UpdateTray();
+            return;
+        }
+
+        var result = await _s.Sender.SubmitAsync(type, d.At, "agent", d.Code, ct ?? _stop.Token);
+        switch (result.Outcome)
+        {
+            case SubmitOutcome.Queued:
+                _drainFailures = Math.Max(_drainFailures, 1);
+                _nextDrain = now.AddSeconds(DrainBackoffSeconds[0]);
+                _notifier.Show("queued", $"⚠️ No pude registrar tu {(type == EventType.CheckIn ? "entrada" : "salida")} — reintentando",
+                    $"Quedó guardada con la hora {d.At.ToLocalTime():HH:mm} ({result.Message}). No se pierde.", persistent: false);
+                if (result.Error is not null) HandleFailure(result.Error, "envío");
+                break;
+            case SubmitOutcome.Failed or SubmitOutcome.Stale:
+                _notifier.Show("failed", "⚠️ Ponctuel no aceptó el evento", result.Message, persistent: true, silent: false,
+                    new ToastButton("Ver hoy", "ponctuel://status"));
+                break;
+            case SubmitOutcome.AlreadyInState:
+                _s.Log.Write("NOOP", result.Message);
+                break;
+        }
+        UpdateTray();
+    }
+
+    void OnConfirmed(QueueRecord p, ServerEvent? server, string via)
+    {
+        _ui.Post(_ =>
+        {
+            _notifier.Remove("queued");
+            _ = RefreshTrayFromServerAsync();
+            var late = _s.Clock.Now - p.At > TimeSpan.FromMinutes(2) ? " (enviado con la hora real)" : "";
+            _notifier.Show("event", $"{(p.Type == EventType.CheckIn ? "✅" : "🚪")} {p.Type.Label()} registrado — {p.At.ToLocalTime():HH:mm}",
+                via == "auto-fallback" ? "El servidor no permitió la hora real: se registró con la hora actual." : $"Confirmado por el servidor{late}.");
+            UpdateTray();
+        }, null);
+    }
+
+    async Task DrainAsync(bool force = false)
+    {
+        if (_s.Config.DryRun && _s.Queue.Pending().Count == 0) return;
+        if (!force && _s.Clock.Now < _nextDrain) return;
+        var pending = _s.Queue.Pending().Count;
+        if (pending == 0) return;
+        var r = await _s.Sender.DrainAsync(_stop.Token);
+        if (r.Remaining == 0)
+        {
+            if (_drainFailures > 0) _s.Log.Write("QUEUE_DRAINED", $"{r.Sent} enviado(s), {r.Skipped} omitido(s)");
+            _drainFailures = 0;
+            _nextDrain = DateTimeOffset.MinValue;
+            _s.State.Update(st => st.DrainFailures = 0);
+            return;
+        }
+        _drainFailures++;
+        var wait = DrainBackoffSeconds[Math.Min(_drainFailures - 1, DrainBackoffSeconds.Length - 1)];
+        _nextDrain = _s.Clock.Now.AddSeconds(wait + Random.Shared.Next(0, Math.Max(1, wait / 5)));
+        _s.State.Update(st => st.DrainFailures = _drainFailures);
+        if (r.Error is not null) HandleFailure(r.Error, "cola");
+        if (_drainFailures == 10)
+            _notifier.Show("queued", $"⚠️ {r.Remaining} evento(s) sin enviar", $"Último motivo: {r.StopReason}. Siguen guardados con su hora real; reintento cada 15 min.",
+                persistent: true, silent: false, new ToastButton("Ver estado", "ponctuel://status"));
+    }
+
+    async Task ReconcileAsync(DateTimeOffset now)
+    {
+        _lastReconcile = now;
+        if (_s.Config.DryRun) return; // shadow: only the start-up reconcile seeds the simulation
+        if (_s.Queue.Pending().Count > 0 || AuthState.Load(_s.Paths).Status != AuthStatus.Ok) return;
+        try
+        {
+            var userId = await _s.Sender.EnsureUserIdAsync(_stop.Token);
+            var last = await _s.Api.GetLastEventAsync(userId, _stop.Token);
+            bool changed;
+            lock (_engineGate)
+            {
+                if (_engine.State.GraceDeadline is not null) return;
+                changed = _engine.Reconcile(last?.Type == EventType.CheckIn, last?.At, now);
+            }
+            if (changed) _s.Log.Write("RECONCILE", $"el servidor dice {last?.Type.Wire()} {last?.At.ToLocalTime():HH:mm} (marca externa): se adopta");
+        }
+        catch (Exception ex) { HandleFailure(ex, "reconciliación"); }
+    }
+
+    // =====================================================================================
+    // Session recovery ladder (plan §10): L2 transient backoff, L3 silent, L4 interactive + reminders
+    // =====================================================================================
+
+    void HandleFailure(Exception ex, string where)
+    {
+        var now = _s.Clock.Now;
+        var auth = AuthState.Load(_s.Paths, _s.Log);
+        switch (ex)
+        {
+            case LoginRequiredException lr when auth.Status == AuthStatus.Ok:
+                _s.Log.Write("AUTH_TERMINAL", $"{where}: {lr.Message} → L3 (re-login silencioso)");
+                auth.Status = AuthStatus.Recovering;
+                auth.Since = now;
+                auth.Reason = lr.Message;
+                auth.SilentAttempts = 0;
+                auth.NextSilentAttempt = now.AddMinutes(_s.Config.SilentReauthDelayMinutes[0]);
+                auth.Save(_s.Paths);
+                break;
+            case AuthRateLimitedException rl when !auth.BreakerOpen(now):
+                auth.BreakerUntil = now.AddMinutes(_s.Config.RateLimitPauseMinutes);
+                auth.BreakerReason = rl.Message;
+                auth.Save(_s.Paths);
+                _s.Log.Write("BREAKER_OPEN", $"{rl.Message}: parada total {_s.Config.RateLimitPauseMinutes} min");
+                _notifier.Show("breaker", "🛑 Pausa anti-bloqueo de cuenta",
+                    $"Keycloak pidió frenar. No se intenta nada hasta las {auth.BreakerUntil.Value.ToLocalTime():HH:mm}; tus marcas se guardan localmente.",
+                    persistent: true, silent: false, new ToastButton("Ver estado", "ponctuel://status"));
+                break;
+            case AuthConfigException ce when auth.Status != AuthStatus.LoginRequired:
+                _s.Log.Write("AUTH_CONFIG", ce.Message);
+                SetLoginRequired(auth, now, ce.Message);
+                break;
+            case ApiException { Status: 403 or 405 } api when !api.Transient:
+                _s.Log.Write("API_FORBIDDEN", $"{where}: {api.Message}");
+                break;
+            case ApiException { Transient: true } or AuthTransientException:
+                _s.Log.Write("TRANSIENT", $"{where}: {ex.Message} (se reintenta)");
+                break;
+            case LoginRequiredException:
+                break;
+            default:
+                _s.Log.Error("FAILURE_" + where.ToUpperInvariant().Replace(' ', '_'), ex);
+                break;
+        }
+        UpdateTray();
+    }
+
+    void SetLoginRequired(AuthState auth, DateTimeOffset now, string reason)
+    {
+        auth.Status = AuthStatus.LoginRequired;
+        auth.Since = now;
+        auth.Reason = reason;
+        auth.LastReminder = null;
+        auth.NextSilentAttempt = null;
+        auth.Save(_s.Paths);
+        _s.Log.Write("LOGIN_REQUIRED", $"{reason} → L4: recordatorio cada {_s.Config.LoginReminderMinutes} min hasta iniciar sesión");
+    }
+
+    async Task AuthTickAsync(DateTimeOffset now)
+    {
+        var auth = AuthState.Load(_s.Paths, _s.Log);
+        if (auth.BreakerOpen(now) || _loginOpen) return;
+        switch (auth.Status)
+        {
+            case AuthStatus.Recovering when auth.NextSilentAttempt is { } next && now >= next:
+            {
+                auth.SilentAttempts++;
+                auth.Save(_s.Paths);
+                _s.Log.Write("L3_ATTEMPT", $"re-login silencioso {auth.SilentAttempts}/{_s.Config.SilentReauthDelayMinutes.Count}");
+                if (await OpenLoginAsync(silent: true)) return;
+                auth = AuthState.Load(_s.Paths, _s.Log);
+                if (auth.SilentAttempts >= _s.Config.SilentReauthDelayMinutes.Count)
+                    SetLoginRequired(auth, now, auth.Reason ?? "la sesión no se pudo recuperar en silencio");
+                else
+                {
+                    auth.NextSilentAttempt = now.AddMinutes(_s.Config.SilentReauthDelayMinutes[auth.SilentAttempts]);
+                    auth.Save(_s.Paths);
+                }
+                break;
+            }
+            case AuthStatus.LoginRequired when auth.LastReminder is null || now - auth.LastReminder >= TimeSpan.FromMinutes(_s.Config.LoginReminderMinutes):
+            {
+                // Always, also nights and weekends (explicit decision, plan §10.4).
+                auth.LastReminder = now;
+                auth.Save(_s.Paths);
+                var pending = _s.Queue.Pending().Count;
+                _s.Log.Write("LOGIN_REMINDER", $"aviso de inicio de sesión ({pending} evento(s) en cola)");
+                _notifier.Show("login", "🔑 Iniciá sesión en Ponctuel",
+                    pending > 0 ? $"Tus marcas se están guardando localmente ({pending} pendiente(s))." : "Tus marcas se están guardando localmente.",
+                    persistent: true, silent: false,
+                    new ToastButton("Iniciar sesión", "ponctuel://login"), new ToastButton("Más tarde", "ponctuel://later"));
+                break;
+            }
+        }
+    }
+
+    async Task<bool> OpenLoginAsync(bool silent)
+    {
+        if (_loginOpen) return false;
+        _loginOpen = true;
+        try
+        {
+            if (!silent) _notifier.Remove("login");
+            _s.Log.Write(silent ? "L3_START" : "L4_WINDOW", silent ? "WebView2 oculto con el perfil persistente" : "ventana de inicio de sesión abierta");
+            var (tokens, failure) = await LoginWindow.RunAsync(_s, silent);
+            if (tokens is null)
+            {
+                _s.Log.Write(silent ? "L3_FAIL" : "L4_CANCEL", failure ?? "sin detalle");
+                return false;
+            }
+            _s.Tokens.Save(tokens);
+            _s.Auth.MarkLoggedIn(silent ? "re-login silencioso (L3)" : "login interactivo (L4)");
+            _s.Log.Write(silent ? "L3_OK" : "L4_OK", $"sesión restablecida: {tokens.Name} <{tokens.Email}>");
+            _nextDrain = DateTimeOffset.MinValue;
+            var pending = _s.Queue.Pending().Count;
+            await DrainAsync(force: true);
+            await ReconcileAsync(_s.Clock.Now);
+            _notifier.Remove("login");
+            if (!silent || pending > 0)
+                _notifier.Show("login-ok", "✅ Sesión restablecida",
+                    pending > 0 ? $"{pending - _s.Queue.Pending().Count} evento(s) pendiente(s) enviado(s)." : "Todo listo, vuelvo a marcar solo.");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _s.Log.Error("LOGIN_ERROR", ex);
+            return false;
+        }
+        finally
+        {
+            _loginOpen = false;
+            UpdateTray();
+        }
+    }
+
+    /// <summary>06:30 on work days: validate the session before the day starts (plan §10.6).</summary>
+    async Task CanaryAsync(DateTimeOffset now)
+    {
+        var today = DateOnly.FromDateTime(now.LocalDateTime);
+        if (!_s.Calendar.IsWorkDay(today) || now.LocalDateTime.TimeOfDay < TimeSpan.Parse(_s.Config.CanaryCheckTime)) return;
+        if (_s.State.Load().LastCanaryDay == today) return;
+        _s.State.Update(st => st.LastCanaryDay = today);
+        if (AuthState.Load(_s.Paths).Status != AuthStatus.Ok) return; // the ladder is already working on it
+        try
+        {
+            await _s.Auth.GetAccessTokenAsync(_stop.Token, forceRefresh: true);
+            await _s.Api.GetMeAsync(_stop.Token);
+            _s.Log.Write("CANARY_OK", "sesión válida para la jornada");
+        }
+        catch (Exception ex)
+        {
+            _s.Log.Write("CANARY_FAIL", ex.Message);
+            HandleFailure(ex, "canario");
+        }
+    }
+
+    async Task NightlyAuditAsync(DateTimeOffset now)
+    {
+        var today = DateOnly.FromDateTime(now.LocalDateTime);
+        if (_s.Config.DryRun || !_s.Calendar.IsWorkDay(today) || now < _s.Calendar.WorkEndOf(now).AddMinutes(5)) return;
+        if (_s.State.Load().LastAuditDay == today) return;
+        _s.State.Update(st => st.LastAuditDay = today);
+        await AuditAsync(today);
+    }
+
+    async Task AuditYesterdayAsync()
+    {
+        if (_s.Config.DryRun) return;
+        var yesterday = DateOnly.FromDateTime(_s.Clock.Now.LocalDateTime).AddDays(-1);
+        var last = _s.State.Load().LastAuditDay;
+        if (last is not null && last >= yesterday) return;
+        if (_s.Calendar.IsWorkDay(yesterday)) await AuditAsync(yesterday);
+    }
+
+    async Task AuditAsync(DateOnly day)
+    {
+        var audit = _s.Reports.Audit(day, _s.Reports.LocalMarks(), await _s.ServerMarksAsync(day, _stop.Token));
+        _s.Log.Write("AUDIT", $"{day:yyyy-MM-dd}: {(audit.Discrepancy ? "DISCREPANCIA " + string.Join("; ", audit.Causes) : "ok")}");
+        if (audit.Discrepancy)
+            _notifier.Show("audit", $"⚠️ Discrepancia en el registro del {day:dd/MM}",
+                audit.Causes.FirstOrDefault() ?? "El servidor tiene menos tiempo que el registro local. Revisá con \"ponctuel audit\".",
+                persistent: true, silent: false, new ToastButton("Ver hoy", "ponctuel://status"));
+    }
+
+    // =====================================================================================
+    // System events
+    // =====================================================================================
+
+    /// <summary>
+    /// Win+L: immediate checkout. Remote desktop / console disconnect: checkout only if not reconnected within the grace
+    /// (closing and reopening RDP to change monitors is not a departure). Unlock / reconnect: immediate check-in.
+    /// </summary>
+    void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
+    {
+        var reason = e.Reason;
+        _ui.Post(async _ =>
+        {
+            try
+            {
+                var now = _s.Clock.Now;
+                Decision d = Decision.Nothing();
+                switch (reason)
+                {
+                    case SessionSwitchReason.SessionLock:
+                        lock (_engineGate) d = _engine.OnLock(now);
+                        break;
+                    case SessionSwitchReason.RemoteDisconnect or SessionSwitchReason.ConsoleDisconnect:
+                        lock (_engineGate) _engine.OnRemoteDisconnect(now);
+                        _s.Log.Write("SESSION", $"{reason}: salida solo si no se reconecta en {_s.Config.RemoteDisconnectGraceSeconds}s");
+                        return;
+                    case SessionSwitchReason.SessionUnlock or SessionSwitchReason.RemoteConnect or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.SessionLogon:
+                        _s.Log.Write("SESSION", $"{reason}");
+                        lock (_engineGate) d = _engine.OnSessionActive(now, reason switch
+                        {
+                            SessionSwitchReason.RemoteConnect => "reconexión de escritorio remoto",
+                            SessionSwitchReason.ConsoleConnect => "conexión en la consola",
+                            SessionSwitchReason.SessionLogon => "inicio de sesión de Windows",
+                            _ => "desbloqueo de sesión",
+                        });
+                        break;
+                    default:
+                        return;
+                }
+                await HandleDecisionAsync(d, now, TimeSpan.Zero);
+            }
+            catch (Exception ex) { _s.Log.Error("SESSION_ERROR", ex); }
+        }, null);
+    }
+
+    void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Suspend) OnShutdown("suspensión");
+        else if (e.Mode == PowerModes.Resume)
+        {
+            _s.Log.Write("RESUME", "el equipo volvió de suspensión: reconciliar");
+            _lastReconcile = DateTimeOffset.MinValue;
+            _nextDrain = DateTimeOffset.MinValue;
+            _pokeRequested = true;
+        }
+    }
+
+    /// <summary>
+    /// Suspend / shutdown / logoff: checkout written to the queue (Flush to disk) before anything else, then a send
+    /// attempt with a hard 4 s budget. If it does not make it, the next start drains it with the real time.
+    /// </summary>
+    void OnShutdown(string why)
+    {
+        try
+        {
+            var now = _s.Clock.Now;
+            Decision d;
+            lock (_engineGate) d = _engine.OnPowerDown(now, why);
+            _s.Log.Write("POWER_DOWN", $"{why}{(d.Kind == DecisionKind.CheckOut ? ": checkout síncrono" : "")}");
+            if (d.Kind == DecisionKind.CheckOut)
+            {
+                using var budget = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                var task = Task.Run(() => ExecuteDetachedAsync(d, now, budget.Token));
+                task.Wait(TimeSpan.FromSeconds(4.5));
+            }
+            WriteHeartbeat(now, cleanExit: why != "suspensión");
+        }
+        catch (Exception ex) { _s.Log.Error("POWER_DOWN_ERROR", ex); }
+    }
+
+    async Task ExecuteDetachedAsync(Decision d, DateTimeOffset now, CancellationToken ct)
+    {
+        var type = EventType.CheckOut;
+        lock (_engineGate) _engine.Applied(d, now);
+        if (_s.Config.DryRun)
+        {
+            DurableFile.AppendLine(_s.Paths.Shadow, System.Text.Json.JsonSerializer.Serialize(new HistoryRecord
+            {
+                Id = Guid.NewGuid().ToString("N")[..12], Type = type, At = d.At, SentAt = now, Via = "shadow", Origin = "agent", Reason = d.Code,
+            }, Json.Data));
+            return;
+        }
+        try { await _s.Sender.SubmitAsync(type, d.At, "agent", d.Code, ct); }
+        catch (OperationCanceledException) { _s.Log.Write("POWER_DOWN_QUEUED", "sin tiempo para enviar: queda en la cola"); }
+    }
+
+    void OnSessionEnded()
+    {
+        WriteHeartbeat(_s.Clock.Now, cleanExit: true);
+        _s.Log.Write("AGENT_STOP", "fin de sesión de Windows");
+    }
+
+    // =====================================================================================
+    // ponctuel:// handling
+    // =====================================================================================
+
+    async Task HandleUriAsync(string raw)
+    {
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri) || uri.Scheme != "ponctuel") return;
+        var action = uri.Host.ToLowerInvariant();
+        var now = _s.Clock.Now;
+        _s.Log.Write("URI", raw);
+        switch (action)
+        {
+            case "login":
+                await OpenLoginAsync(silent: false);
+                break;
+            case "later":
+                _s.Log.Write("LOGIN_SNOOZE", $"recordatorio de nuevo en {_s.Config.LoginReminderMinutes} min");
+                break;
+            case "stay":
+                lock (_engineGate) _engine.Stay(now);
+                _notifier.Remove("grace");
+                _s.Log.Write("GRACE_STAY", "\"Sigo aquí\" desde la notificación");
+                break;
+            case "checkout-now":
+            {
+                Decision d;
+                lock (_engineGate) d = _engine.CheckoutNow(now);
+                _notifier.Remove("grace");
+                if (d.Kind == DecisionKind.CheckOut) await ExecuteAsync(d, now);
+                break;
+            }
+            case "snooze":
+            {
+                var minutes = int.TryParse(System.Web.HttpUtility.ParseQueryString(uri.Query)["m"], out var m) ? m : 30;
+                new PauseState { Until = now.AddMinutes(minutes), Reason = "snooze desde notificación" }.Save(_s.Paths);
+                _s.Log.Write("PAUSE", $"{minutes} min desde notificación");
+                break;
+            }
+            case "status":
+                ShowToday();
+                break;
+            case "refresh":
+                _serverWeekAt = DateTimeOffset.MinValue;
+                _lastReconcile = DateTimeOffset.MinValue;
+                _nextDrain = DateTimeOffset.MinValue;
+                _pokeRequested = true;
+                break;
+            case "reload":
+                Reload();
+                break;
+        }
+        UpdateTray();
+    }
+
+    void Reload()
+    {
+        var old = _engine.State;
+        _s.Sender.Confirmed -= OnConfirmed;
+        _s = new PonctuelServices("agent");
+        _s.Sender.Confirmed += OnConfirmed;
+        _engine = new DecisionEngine(_s.Config, _s.Calendar);
+        CopyState(old, _engine.State);
+        _panel = WitnessPanel.CreateDefault(_s.Config, _s.Log, _s.Clock);
+        _s.Log.Write("RELOAD", $"configuración recargada, modo {(_s.Config.DryRun ? "SOMBRA" : "REAL")}");
+        _lastReconcile = DateTimeOffset.MinValue;
+        _pokeRequested = true;
+        BuildMenu();
+    }
+
+    static void CopyState(EngineState from, EngineState to)
+    {
+        foreach (var p in typeof(EngineState).GetProperties()) p.SetValue(to, p.GetValue(from));
+    }
+
+    // =====================================================================================
+    // Tray, heartbeat, witness log
+    // =====================================================================================
+
+    void BuildMenu()
+    {
+        var menu = new ContextMenuStrip();
+        var header = new ToolStripMenuItem("Ponctuel") { Enabled = false };
+        menu.Items.Add(header);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Resumen de hoy", null, (_, _) => ShowToday());
+        menu.Items.Add("Marcar entrada ahora", null, async (_, _) => await ManualAsync(EventType.CheckIn));
+        menu.Items.Add("Marcar salida ahora", null, async (_, _) => await ManualAsync(EventType.CheckOut));
+        var at = new ToolStripMenuItem("Marcar con otra hora");
+        at.DropDownItems.Add("Entrada a las…", null, async (_, _) => await ManualAtAsync(EventType.CheckIn));
+        at.DropDownItems.Add("Salida a las…", null, async (_, _) => await ManualAtAsync(EventType.CheckOut));
+        menu.Items.Add(at);
+        var pause = new ToolStripMenuItem("Pausar automatización");
+        foreach (var m in new[] { 30, 60, 90, 120 })
+            pause.DropDownItems.Add($"{m} min", null, (_, _) =>
+            {
+                new PauseState { Until = _s.Clock.Now.AddMinutes(m), Reason = "menú de bandeja" }.Save(_s.Paths);
+                _s.Log.Write("PAUSE", $"{m} min desde la bandeja");
+                UpdateTray();
+            });
+        menu.Items.Add(pause);
+        menu.Items.Add("Reanudar", null, (_, _) => { new PauseState().Save(_s.Paths); _s.Log.Write("RESUME", "bandeja"); UpdateTray(); });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Iniciar sesión…", null, async (_, _) => await OpenLoginAsync(silent: false));
+        menu.Items.Add("Configuración…", null, (_, _) => OpenSettings());
+        menu.Items.Add("Abrir log de hoy", null, (_, _) => OpenLog());
+        menu.Items.Add(new ToolStripMenuItem(_s.Config.DryRun ? "Modo: SOMBRA (no envía)" : "Modo: REAL") { Enabled = false });
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("Salir", null, (_, _) => Exit());
+        menu.Opening += (_, _) => header.Text = StatusLine();
+        _tray.ContextMenuStrip = menu;
+    }
+
+    /// <summary>Same path as `ponctuel in/out`: write-ahead queue, send, verify (plan §8).</summary>
+    async Task ManualAsync(EventType type, DateTimeOffset? at = null)
+    {
+        var now = _s.Clock.Now;
+        var when = at ?? now;
+        if (!_s.Calendar.IsWithinWindow(when) &&
+            MessageBox.Show($"Estás fuera del horario laboral. ¿Registrar {type.Label()} igual?", "Ponctuel", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+        var reason = at is null ? "manual (bandeja)" : $"manual (bandeja, hora {when.LocalDateTime:HH:mm})";
+        var r = await _s.Sender.SubmitAsync(type, when, "tray", reason, _stop.Token);
+        // In shadow mode the simulation stays independent of real marks, so the comparison of plan §12 is meaningful.
+        if (!_s.Config.DryRun && r.Outcome is SubmitOutcome.Sent or SubmitOutcome.AlreadyInState)
+            lock (_engineGate) _engine.Reconcile(type == EventType.CheckIn, when, now);
+        if (r.Outcome != SubmitOutcome.Sent) _notifier.Show("manual", $"{type.Label()}: {r.Outcome}", r.Message);
+        UpdateTray();
+    }
+
+    /// <summary>Like `ponctuel out --at HH:mm`: a mark with the real time, sent through the manual endpoint.</summary>
+    async Task ManualAtAsync(EventType type)
+    {
+        using var dialog = new TimeDialog(type, _s.Clock.Now);
+        if (dialog.ShowDialog() != DialogResult.OK) return;
+        await ManualAsync(type, dialog.Value);
+    }
+
+    string StatusLine()
+    {
+        var auth = AuthState.Load(_s.Paths);
+        var now = _s.Clock.Now;
+        var mode = _s.Config.DryRun ? " [sombra]" : "";
+        if (auth.BreakerOpen(now)) return $"Pausa anti-bloqueo hasta {auth.BreakerUntil!.Value.ToLocalTime():HH:mm}{mode}";
+        if (auth.Status == AuthStatus.LoginRequired) return $"Hace falta iniciar sesión{mode}";
+        var pause = PauseState.Load(_s.Paths);
+        var real = LastRealMark(now);
+        var core = real is null ? (_engine.State.CheckedIn ? "Dentro" : "Fuera")
+            : $"{(real.Type == EventType.CheckIn ? "Dentro" : "Fuera")} desde {real.At.ToLocalTime():HH:mm}";
+        if (pause.Active(now)) core += $" · pausa hasta {pause.Until!.Value.ToLocalTime():HH:mm}";
+        var pending = _s.Queue.Pending().Count;
+        if (pending > 0) core += $" · {pending} en cola";
+        return core + mode;
+    }
+
+    async Task RefreshTrayFromServerAsync()
+    {
+        try
+        {
+            await RefreshServerWeekAsync(_s.Clock.Now);
+            UpdateTray();
+        }
+        catch (Exception ex) { _s.Log.Error("TRAY_REFRESH", ex); }
+    }
+
+    /// <summary>Last real mark (server). Null until the first read, or when the week has no marks yet.</summary>
+    Mark? LastRealMark(DateTimeOffset now) => _serverWeek?.Where(m => m.At <= now).MaxBy(m => m.At);
+
+    /// <summary>Real marks of the current week from the server (also when marking through the portal), for the tooltip.</summary>
+    async Task RefreshServerWeekAsync(DateTimeOffset now)
+    {
+        _serverWeekAt = now;
+        if (AuthState.Load(_s.Paths).Status != AuthStatus.Ok) return;
+        var marks = await _s.ServerMarksAsync(DateOnly.FromDateTime(now.LocalDateTime), _stop.Token);
+        if (marks is not null) _serverWeek = marks;
+    }
+
+    /// <summary>Once a day, when today's real hours reach the daily target (8 h).</summary>
+    void NotifyDailyTarget(DateTimeOffset now)
+    {
+        if (!_s.Config.NotifyDailyTarget || _serverWeek is null) return;
+        var today = DateOnly.FromDateTime(now.LocalDateTime);
+        var day = Timesheet.Build(today, _serverWeek, now);
+        var target = TimeSpan.FromHours(_s.Config.DailyTargetHours);
+        if (day.Worked < target || _s.State.Load().DailyTargetNotifiedDay == today) return;
+        _s.State.Update(st => st.DailyTargetNotifiedDay = today);
+        _s.Log.Write("DAILY_TARGET", $"{Spanish.Duration(day.Worked)} trabajadas hoy (objetivo {target.TotalHours:0}h)");
+        var reachedAt = now - (day.Worked - target);
+        _notifier.Show("target", $"🎯 Cumpliste las {target.TotalHours:0} horas de hoy",
+            $"Llegaste a las {target.TotalHours:0}h a las {reachedAt.ToLocalTime():HH:mm} (entrada {day.FirstIn!.Value.ToLocalTime():HH:mm}).",
+            persistent: false, silent: false, new ToastButton("Ver hoy", "ponctuel://status"));
+    }
+
+    /// <summary>
+    /// Compact tray tooltip (Windows caps it at ~127 chars):
+    ///   Dentro desde 15:09 | Hoy 4h19 de 8h · faltan 3h41 (~18:50) | Semana 13h14 de 40h | Modo sombra
+    /// The first line is replaced by the most urgent problem, if any.
+    /// </summary>
+    string Tooltip()
+    {
+        var now = _s.Clock.Now;
+        var today = DateOnly.FromDateTime(now.LocalDateTime);
+        var lines = new List<string>();
+        var auth = AuthState.Load(_s.Paths);
+        var pause = PauseState.Load(_s.Paths);
+        var pending = _s.Queue.Pending().Count;
+        var last = LastRealMark(now);
+
+        if (auth.BreakerOpen(now)) lines.Add($"🛑 Pausa anti-bloqueo hasta {auth.BreakerUntil!.Value.ToLocalTime():HH:mm}");
+        else if (auth.Status == AuthStatus.LoginRequired) lines.Add("🔑 Falta iniciar sesión");
+        else if (pending > 0) lines.Add($"⏳ {pending} marca(s) en cola");
+        else if (pause.Active(now)) lines.Add($"⏸ Pausa hasta {pause.Until!.Value.ToLocalTime():HH:mm}");
+        else if (last is not null) lines.Add($"{(last.Type == EventType.CheckIn ? "Dentro" : "Fuera")} desde {last.At.ToLocalTime():HH:mm}");
+        else lines.Add("Ponctuel");
+
+        if (_serverWeek is not null)
+        {
+            var day = Timesheet.Build(today, _serverWeek, now);
+            var target = TimeSpan.FromHours(_s.Config.DailyTargetHours);
+            if (day.Intervals.Count > 0 || _s.Calendar.IsWorkDay(today))
+            {
+                var left = target - day.Worked;
+                var hoy = $"Hoy {Spanish.Duration(day.Worked)}";
+                lines.Add(left <= TimeSpan.Zero ? $"{hoy} · +{Spanish.Duration(-left)}"
+                    : day.Provisional ? $"{hoy} de {target.TotalHours:0}h · faltan {Spanish.Duration(left)} (~{now.Add(left).ToLocalTime():HH:mm})"
+                    : $"{hoy} de {target.TotalHours:0}h · faltan {Spanish.Duration(left)}");
+            }
+            var week = Enumerable.Range(0, 7).Select(i => Timesheet.Monday(today).AddDays(i))
+                .Aggregate(TimeSpan.Zero, (t, d) => t + Timesheet.Build(d, _serverWeek, now).Worked);
+            lines.Add($"Semana {Spanish.Duration(week)} de {_s.Config.WeeklyTargetHours:0}h");
+        }
+        if (_s.Config.DryRun) lines.Add("Modo sombra");
+        return string.Join("\n", lines);
+    }
+
+    void UpdateTray()
+    {
+        try
+        {
+            var auth = AuthState.Load(_s.Paths);
+            var alert = auth.Status == AuthStatus.LoginRequired || auth.BreakerOpen(_s.Clock.Now);
+            // Real state (server marks), not the shadow simulation: in shadow mode they can differ on purpose.
+            var inside = LastRealMark(_s.Clock.Now) is { } real ? real.Type == EventType.CheckIn : _engine.State.CheckedIn;
+            var color = alert ? Icons.Alert : inside ? Icons.In : Icons.Out;
+            _tray.Icon = Icons.For(color, _s.Config.DryRun);
+            var text = Tooltip();
+            _tray.Text = text.Length > 127 ? text[..127] : text;
+        }
+        catch { }
+    }
+
+    void ShowToday()
+    {
+        var day = DateOnly.FromDateTime(_s.Clock.Now.LocalDateTime);
+        _ = Task.Run(async () =>
+        {
+            var server = _s.Config.DryRun ? null : await _s.ServerMarksAsync(day, _stop.Token);
+            var text = _s.Reports.Today(day, _s.Reports.LocalMarks(_s.Config.DryRun), server, _s.Config.DryRun);
+            text = $"  {StatusLine()}\n" + text;
+            _ui.Post(_ => new TextWindow("Ponctuel — Hoy", text).Show(), null);
+        });
+    }
+
+    SettingsWindow? _settings;
+
+    void OpenSettings()
+    {
+        if (_settings is { IsDisposed: false })
+        {
+            _settings.Activate();
+            return;
+        }
+        _settings = new SettingsWindow(_s, () => _ui.Post(_ => Reload(), null));
+        _settings.Show();
+    }
+
+    void OpenLog()
+    {
+        var file = _s.Log.FileFor(DateOnly.FromDateTime(_s.Clock.Now.LocalDateTime));
+        if (File.Exists(file)) Process.Start(new ProcessStartInfo("notepad.exe", $"\"{file}\"") { UseShellExecute = false });
+    }
+
+    void WriteHeartbeat(DateTimeOffset now, bool cleanExit, string? mode = null)
+    {
+        _lastHeartbeat = now;
+        try
+        {
+            new Heartbeat
+            {
+                Pid = Environment.ProcessId, At = now, LastInputAt = now - Native.IdleTime(), CheckedIn = _engine.State.CheckedIn,
+                CleanExit = cleanExit, Version = HttpFactory.UserAgent, Mode = mode ?? (_s.Config.DryRun ? "shadow" : "real"),
+            }.Save(_s.Paths);
+        }
+        catch (Exception ex) { _s.Log.Error("HEARTBEAT_FAIL", ex); }
+    }
+
+    void LogWitnesses(DateTimeOffset now, TimeSpan idle)
+    {
+        _lastWitnessLog = now;
+        try
+        {
+            DurableFile.AppendLine(_s.Paths.Witness, System.Text.Json.JsonSerializer.Serialize(new WitnessSample
+            {
+                At = now, CheckedIn = _engine.State.CheckedIn, IdleSeconds = Math.Round(idle.TotalSeconds),
+                Votes = _votes.Select(v => v.Witness).ToList(), Status = _witnessStatus, Shadow = _s.Config.DryRun,
+            }, Json.Data));
+        }
+        catch { }
+    }
+
+    string Shadow() => _s.Config.DryRun ? " [modo sombra: no se enviará]" : "";
+
+    void Exit()
+    {
+        if (MessageBox.Show("Si cerrás Ponctuel no se marca nada automáticamente (el watchdog no lo vuelve a abrir hasta el próximo inicio de sesión, pero te lo recuerda).\n\n¿Cerrar igual? Para una pausa usá \"Pausar automatización\".",
+                "Ponctuel", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) return;
+        _s.Log.Write("AGENT_STOP", "cerrado por el usuario desde la bandeja");
+        WriteHeartbeat(_s.Clock.Now, cleanExit: true, mode: "stopped");
+        Shutdown();
+    }
+
+    void Shutdown()
+    {
+        _closing = true;
+        _stop.Cancel();
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
+        SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        _pipe.Dispose();
+        _power.Dispose();
+        _tray.Visible = false;
+        _tray.Dispose();
+        ExitThread();
+    }
+}

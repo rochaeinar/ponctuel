@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Ponctuel.Agent/Ponctuel.Agent.csproj" />
+    <Project Path="src/Ponctuel.Cli/Ponctuel.Cli.csproj" />
+    <Project Path="src/Ponctuel.Core/Ponctuel.Core.csproj" />
+    <Project Path="src/Ponctuel.Fake/Ponctuel.Fake.csproj" />
+    <Project Path="src/Ponctuel.Watchdog/Ponctuel.Watchdog.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Ponctuel.Tests/Ponctuel.Tests.csproj" />
+  </Folder>
+</Solution>
