@@ -21,3 +21,6 @@ Desktop.ini
 *.dat.bak
 *.jsonl
 *.log
+
+# Personal attendance reports
+reportes/

@@ -229,10 +229,17 @@ public sealed class ProcessWitness(WitnessSettings settings) : IWitness
 ///   2026-10-05T19:33:48.306585-04:00 0x... &lt;INFO&gt; ...: Received Action: UserPresenceAction: {cloud_context: https://teams.microsoft.com, availability: Available}
 /// Verified quirks: the timestamp is UTC despite the "-04:00" suffix, logs rotate every few minutes and presence lines
 /// only appear on change, so the current value may live in an older file. A value counts only after being stable 90 s.
+/// Several signed-in accounts (e.g. a client's tenant): each one logs its own UserPresenceAction with the same
+/// cloud_context, so the last line was the last account to change, not the user's presence (2026-11-03: a meeting in
+/// one account showed as Away because another account went Away). The global state line lists every account:
+///   ... BroadcastGlobalState: New Global State Event: UserDataGlobalState total number of users: 4 { availability: PresenceUnknown, ... } { availability: Busy, ... } ...
+/// Once it is seen, it alone is used, aggregated: a meeting in any account counts.
 /// </summary>
 public sealed class TeamsWitness : IWitness
 {
-    static readonly Regex Presence = new(@"UserPresenceAction:\s*\{cloud_context:\s*(?<ctx>[^,}]+),\s*availability:\s*(?<av>\w+)", RegexOptions.Compiled);
+    internal static readonly Regex Presence = new(@"UserPresenceAction:\s*\{cloud_context:\s*(?<ctx>[^,}]+),\s*availability:\s*(?<av>\w+)", RegexOptions.Compiled);
+    internal static readonly Regex GlobalState = new(@"BroadcastGlobalState: New Global State Event: UserDataGlobalState", RegexOptions.Compiled);
+    internal static readonly Regex GlobalAvailability = new(@"\{\s*availability:\s*(?<av>\w+)", RegexOptions.Compiled);
     static readonly Regex Stamp = new(@"^(?<ts>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?)(?<off>[+-]\d{2}:\d{2}|Z)?", RegexOptions.Compiled);
 
     readonly WitnessSettings _settings;
@@ -243,6 +250,7 @@ public sealed class TeamsWitness : IWitness
     long _position;
     bool _initialised;
     bool _digitsAreUtc = true;
+    bool _sawGlobalState;
 
     public TeamsWitness(WitnessSettings settings, TimeSpan idleThreshold, IClock clock)
     {
@@ -255,7 +263,9 @@ public sealed class TeamsWitness : IWitness
     public string Name => "teams";
     public TeamsPresenceTracker Tracker => _tracker;
 
-    public string LogDirectory => _settings.TeamsLogDirectory ?? Path.Combine(
+    public string LogDirectory => _settings.TeamsLogDirectory ?? DefaultLogDirectory;
+
+    public static string DefaultLogDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         @"Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\Logs");
 
@@ -339,10 +349,30 @@ public sealed class TeamsWitness : IWitness
 
     (string Availability, DateTimeOffset At)? Parse(string line)
     {
+        if (GlobalState.IsMatch(line))
+        {
+            _sawGlobalState = true;
+            var all = GlobalAvailability.Matches(line).Select(g => g.Groups["av"].Value);
+            return Aggregate(all) is { } av ? (av, ParseTimestamp(line, _digitsAreUtc) ?? _clock.Now) : null;
+        }
+        if (_sawGlobalState) return null;
         var m = Presence.Match(line);
         if (!m.Success || !m.Groups["ctx"].Value.Contains(_settings.TeamsCloudContext, StringComparison.OrdinalIgnoreCase)) return null;
         return (m.Groups["av"].Value, ParseTimestamp(line, _digitsAreUtc) ?? _clock.Now);
     }
+
+    /// <summary>The presence that says the most about the user across accounts: a meeting anywhere wins, then green.</summary>
+    internal static string? Aggregate(IEnumerable<string> availabilities) =>
+        availabilities.Where(a => Rank(a) > 0).OrderByDescending(Rank).FirstOrDefault();
+
+    static int Rank(string availability) => availability switch
+    {
+        "Presenting" or "InAMeeting" or "InACall" or "OnThePhone" or "Busy" or "DoNotDisturb" => 4,
+        "Available" => 3,
+        "AvailableIdle" or "BusyIdle" => 2,
+        "PresenceUnknown" or "Unknown" or "" => 0,
+        _ => 1, // Away, BeRightBack, Offline...
+    };
 
     /// <summary>
     /// Teams writes UTC digits with a local-looking suffix (verified). In case a future version fixes it, the reading is

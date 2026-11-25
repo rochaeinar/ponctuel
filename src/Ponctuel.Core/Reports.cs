@@ -101,6 +101,16 @@ public sealed class ReportBuilder
         _clock = clock ?? SystemClock.Instance;
     }
 
+    /// <summary>Valid Teams time of a day (green, plus red when TeamsCountMeetings), null without data. Default: the history kept by the agent.</summary>
+    public Func<DateOnly, TimeSpan?>? TeamsValid { get; set; }
+
+    Func<DateOnly, TimeSpan?> Teams()
+    {
+        if (TeamsValid is { } f) return f;
+        var log = new TeamsPresenceLog(_paths.TeamsPresence, () => "", () => _config.Witnesses.TeamsCloudContext);
+        return day => log.Day(day, _clock.Now, _config.Witnesses.TeamsCompanyAccount, _config.Witnesses.TeamsCountMeetings) is { Spans.Count: > 0 } t ? t.Valid : null;
+    }
+
     public List<Mark> LocalMarks(bool shadow = false)
     {
         if (shadow)
@@ -182,6 +192,9 @@ public sealed class ReportBuilder
     {
         var days = WeekDays(anyDay, marks, shadow);
         var monday = Timesheet.Monday(anyDay);
+        var teams = Teams();
+        var teamsTotal = TimeSpan.Zero;
+        var teamsAny = false;
         var sb = new StringBuilder();
         sb.AppendLine();
         sb.AppendLine($"  Semana {Timesheet.IsoWeek(monday)}  ·  {monday.Day}–{monday.AddDays(4).Day} {Spanish.MonthShort(monday.AddDays(4).Month)} {monday.Year}{(shadow ? "   [modo sombra]" : "")}");
@@ -194,7 +207,9 @@ public sealed class ReportBuilder
             if (d.Intervals.Count > 0) worked++;
             var range = d.Intervals.Count == 0 ? "   —           " : $"{d.FirstIn!.Value.ToLocalTime():HH:mm} → {(d.Provisional ? "ahora" : d.LastOut!.Value.ToLocalTime().ToString("HH:mm"))}";
             var mark = d.Incomplete ? "⚠️" : d.Intervals.Count == 0 ? "" : d.Provisional ? "…" : "✓";
-            sb.AppendLine($"  {Spanish.Short(d.Day.DayOfWeek)} {d.Day.Day,2}   {range,-15} {Spanish.Duration(d.Worked),6}   {mark}");
+            var tv = teams(d.Day);
+            if (tv is { } v) { teamsTotal += v; teamsAny = true; }
+            sb.AppendLine($"  {Spanish.Short(d.Day.DayOfWeek)} {d.Day.Day,2}   {range,-15} {Spanish.Duration(d.Worked),6}   {mark,-2}  Teams {(tv is { } x ? Spanish.Duration(x) : "—"),6}");
         }
         var target = TimeSpan.FromHours(_config.WeeklyTargetHours);
         sb.AppendLine($"  {"",24}──────");
@@ -202,6 +217,8 @@ public sealed class ReportBuilder
         sb.AppendLine($"  {$"Objetivo ({_config.WeeklyTargetHours / _config.DailyTargetHours:0} × {_config.DailyTargetHours:0}h)",-24}{Spanish.Duration(target),-12} {Sign(total - target)}");
         sb.AppendLine($"  {"Promedio diario",-24}{(worked == 0 ? "—" : Spanish.Duration(total / worked))}");
         sb.AppendLine($"  {"Días incompletos",-24}{days.Count(d => d.Incomplete)}");
+        if (teamsAny)
+            sb.AppendLine($"  {"Teams válido",-24}{Spanish.Duration(teamsTotal),-12} {(total > TimeSpan.Zero ? $"{teamsTotal.TotalMinutes / total.TotalMinutes:P0} de lo marcado" : "")}");
         return sb.ToString();
     }
 
@@ -289,6 +306,7 @@ public sealed class ReportBuilder
     {
         var days = WeekDays(anyDay, marks);
         var monday = Timesheet.Monday(anyDay);
+        var teams = Teams();
         Directory.CreateDirectory(_paths.Exports);
         var path = Path.Combine(_paths.Exports, $"ponctuel-semana-{monday:yyyy}-W{Timesheet.IsoWeek(monday):00}.{format}");
         var rows = days.Select(d => (
@@ -297,32 +315,34 @@ public sealed class ReportBuilder
             In: d.FirstIn?.ToLocalTime().ToString("HH:mm") ?? "",
             Out: d.Intervals.Count == 0 ? "" : d.Provisional ? "abierto" : d.LastOut!.Value.ToLocalTime().ToString("HH:mm"),
             Worked: d.Worked.TotalHours.ToString("0.00", CultureInfo.InvariantCulture),
+            Teams: teams(d.Day) is { } tv ? tv.TotalHours.ToString("0.00", CultureInfo.InvariantCulture) : "",
             Pauses: Spanish.Duration(d.Pauses),
             Intervals: string.Join(" ", d.Intervals.Select(i => $"{i.Start.ToLocalTime():HH:mm}-{(i.Provisional ? "…" : i.End.ToLocalTime().ToString("HH:mm"))}")),
             Notes: string.Join(" | ", d.Warnings))).ToList();
         var total = days.Aggregate(TimeSpan.Zero, (t, d) => t + d.Worked);
+        var teamsTotal = days.Aggregate(TimeSpan.Zero, (t, d) => t + (teams(d.Day) ?? TimeSpan.Zero));
         string content = format switch
         {
-            "csv" => "fecha,dia,entrada,salida,horas,pausas,intervalos,notas\n" + string.Join("\n",
-                rows.Select(r => string.Join(",", new[] { r.Date, r.Day, r.In, r.Out, r.Worked, r.Pauses, r.Intervals, r.Notes }.Select(Csv)))) + "\n",
-            "md" => $"# Semana {Timesheet.IsoWeek(monday)} ({monday:yyyy-MM-dd})\n\n| Fecha | Día | Entrada | Salida | Horas | Pausas | Intervalos | Notas |\n|---|---|---|---|---|---|---|---|\n"
-                    + string.Join("\n", rows.Select(r => $"| {r.Date} | {r.Day} | {r.In} | {r.Out} | {r.Worked} | {r.Pauses} | {r.Intervals} | {r.Notes} |"))
-                    + $"\n\n**Total:** {Spanish.Duration(total)} · **Objetivo:** {_config.WeeklyTargetHours:0}h\n",
-            "html" => Html(monday, rows.Select(r => new[] { r.Date, r.Day, r.In, r.Out, r.Worked, r.Pauses, r.Intervals, r.Notes }).ToList(), total),
+            "csv" => "fecha,dia,entrada,salida,horas,teams_valido,pausas,intervalos,notas\n" + string.Join("\n",
+                rows.Select(r => string.Join(",", new[] { r.Date, r.Day, r.In, r.Out, r.Worked, r.Teams, r.Pauses, r.Intervals, r.Notes }.Select(Csv)))) + "\n",
+            "md" => $"# Semana {Timesheet.IsoWeek(monday)} ({monday:yyyy-MM-dd})\n\n| Fecha | Día | Entrada | Salida | Horas | Teams válido | Pausas | Intervalos | Notas |\n|---|---|---|---|---|---|---|---|---|\n"
+                    + string.Join("\n", rows.Select(r => $"| {r.Date} | {r.Day} | {r.In} | {r.Out} | {r.Worked} | {r.Teams} | {r.Pauses} | {r.Intervals} | {r.Notes} |"))
+                    + $"\n\n**Total:** {Spanish.Duration(total)} · **Teams válido:** {Spanish.Duration(teamsTotal)} · **Objetivo:** {_config.WeeklyTargetHours:0}h\n",
+            "html" => Html(monday, rows.Select(r => new[] { r.Date, r.Day, r.In, r.Out, r.Worked, r.Teams, r.Pauses, r.Intervals, r.Notes }).ToList(), total, teamsTotal),
             _ => throw new ArgumentException("formato: csv | md | html"),
         };
         File.WriteAllText(path, content, new UTF8Encoding(true));
         return path;
     }
 
-    string Html(DateOnly monday, List<string[]> rows, TimeSpan total)
+    string Html(DateOnly monday, List<string[]> rows, TimeSpan total, TimeSpan teamsTotal)
     {
         var sb = new StringBuilder();
         sb.Append("<!doctype html><html lang=\"es\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
         sb.Append($"<title>Semana {Timesheet.IsoWeek(monday)}</title><style>body{{font-family:system-ui,sans-serif;margin:24px;color:#1b1b1b;background:#fff}}table{{border-collapse:collapse;width:100%}}th,td{{border-bottom:1px solid #ddd;padding:6px 10px;text-align:left}}th{{background:#f4f4f4}}</style></head><body>");
-        sb.Append($"<h1>Semana {Timesheet.IsoWeek(monday)} · {monday:yyyy-MM-dd}</h1><table><tr><th>Fecha</th><th>Día</th><th>Entrada</th><th>Salida</th><th>Horas</th><th>Pausas</th><th>Intervalos</th><th>Notas</th></tr>");
+        sb.Append($"<h1>Semana {Timesheet.IsoWeek(monday)} · {monday:yyyy-MM-dd}</h1><table><tr><th>Fecha</th><th>Día</th><th>Entrada</th><th>Salida</th><th>Horas</th><th>Teams válido</th><th>Pausas</th><th>Intervalos</th><th>Notas</th></tr>");
         foreach (var r in rows) sb.Append("<tr>" + string.Concat(r.Select(c => $"<td>{WebUtility.HtmlEncode(c)}</td>")) + "</tr>");
-        sb.Append($"</table><p><strong>Total:</strong> {Spanish.Duration(total)} · <strong>Objetivo:</strong> {_config.WeeklyTargetHours:0}h</p></body></html>");
+        sb.Append($"</table><p><strong>Total:</strong> {Spanish.Duration(total)} · <strong>Teams válido:</strong> {Spanish.Duration(teamsTotal)} · <strong>Objetivo:</strong> {_config.WeeklyTargetHours:0}h</p></body></html>");
         return sb.ToString();
     }
 

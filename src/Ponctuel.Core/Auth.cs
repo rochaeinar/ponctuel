@@ -164,6 +164,8 @@ public sealed class AuthState
     public DateTimeOffset? NextSilentAttempt { get; set; }
     public DateTimeOffset? BreakerUntil { get; set; }
     public string? BreakerReason { get; set; }
+    /// <summary>Tail of the refresh token Keycloak rejected: it is not sent again (no hammering) until a new one is saved.</summary>
+    public string? RejectedRefreshTail { get; set; }
 
     public static AuthState Load(PonctuelPaths paths, ForensicLog? log = null) =>
         DurableFile.ReadJson<AuthState>(paths.AuthState, why => log?.Write("AUTHSTATE_FALLBACK", why)) ?? new AuthState();
@@ -206,13 +208,38 @@ public sealed class AuthManager
             throw new AuthRateLimitedException($"pausa anti-bloqueo activa hasta {state.BreakerUntil!.Value.ToLocalTime():HH:mm}");
 
         var tokens = _store.Load() ?? throw new LoginRequiredException("no hay sesión guardada (token.dat)");
+        if (state.RejectedRefreshTail is { } rejected && rejected == tokens.Tail && tokens.ExpiresAt <= _clock.Now)
+            throw new LoginRequiredException("la sesión venció y espera ser recuperada (no se reintenta con la misma credencial)");
         if (!forceRefresh && !tokens.NeedsRefresh(_clock.Now, _config.RefreshAtLifetimePct)) return tokens.AccessToken;
+        if (state.RejectedRefreshTail == tokens.Tail) return tokens.AccessToken; // still valid access token, refresh known dead
 
         using var gate = NamedLock.Acquire(_paths.Token + ".lock", TimeSpan.FromSeconds(30));
         tokens = _store.Load() ?? throw new LoginRequiredException("no hay sesión guardada (token.dat)");
         if (!forceRefresh && !tokens.NeedsRefresh(_clock.Now, _config.RefreshAtLifetimePct)) return tokens.AccessToken;
 
-        var refreshed = await RefreshAsync(tokens, ct).ConfigureAwait(false);
+        TokenSet refreshed;
+        try
+        {
+            refreshed = await RefreshAsync(tokens, ct).ConfigureAwait(false);
+        }
+        catch (LoginRequiredException ex)
+        {
+            // Central place for a dead session (2026-11-04): before, a caller could swallow this and the recovery ladder
+            // never started, while every caller kept hitting Keycloak with the dead token (~800 times a day).
+            var st = AuthState.Load(_paths, _log);
+            st.RejectedRefreshTail = tokens.Tail;
+            if (st.Status == AuthStatus.Ok)
+            {
+                st.Status = AuthStatus.Recovering;
+                st.Since = _clock.Now;
+                st.Reason = ex.Message;
+                st.SilentAttempts = 0;
+                st.NextSilentAttempt = _clock.Now.AddMinutes(_config.SilentReauthDelayMinutes.FirstOrDefault(1));
+                _log.Write("AUTH_TERMINAL", $"{ex.Message} → L3 (re-login silencioso)");
+            }
+            st.Save(_paths);
+            throw;
+        }
         _store.Save(refreshed);
         _log.Write("TOKEN_REFRESH", $"ok, refresh {refreshed.Tail}, access válido hasta {refreshed.ExpiresAt.ToLocalTime():HH:mm:ss}");
         return refreshed.AccessToken;
@@ -233,7 +260,7 @@ public sealed class AuthManager
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(_config.HttpTimeoutSeconds));
+            timeout.CancelAfter(TimeSpan.FromSeconds(Math.Max(60, _config.HttpTimeoutSeconds)));
             response = await _http.SendAsync(request, timeout.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or OperationCanceledException && !ct.IsCancellationRequested)
@@ -252,7 +279,7 @@ public sealed class AuthManager
 
             var error = TryOAuthError(body);
             var status = (int)response.StatusCode;
-            _log.Write("TOKEN_REFRESH_FAIL", $"HTTP {status} {error}");
+            _log.Write("TOKEN_REFRESH_FAIL", $"HTTP {status} {error} {TryOAuthDescription(body)}".TrimEnd());
             throw (status, error) switch
             {
                 (429, _) => new AuthRateLimitedException("Keycloak respondió 429 (demasiadas solicitudes)"),
@@ -266,6 +293,16 @@ public sealed class AuthManager
                 _ => new AuthTransientException($"Keycloak HTTP {status} {error}"),
             };
         }
+    }
+
+    static string TryOAuthDescription(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.TryGetProperty("error_description", out var d) ? $"({d.GetString()})" : "";
+        }
+        catch { return ""; }
     }
 
     static string TryOAuthError(string body)
@@ -288,6 +325,7 @@ public sealed class AuthManager
         state.SilentAttempts = 0;
         state.NextSilentAttempt = null;
         state.LastReminder = null;
+        state.RejectedRefreshTail = null;
         state.Save(_paths);
     }
 }

@@ -46,15 +46,11 @@ public sealed class PonctuelConfig
 
     public GeoPoint? FixedLocation { get; set; }
 
-    /// <summary>If the manual endpoint is forbidden for this user, fall back to an automatic event stamped "now".</summary>
-
-    public bool FallbackToAutomaticWhenManualForbidden { get; set; } = true;
-
 
 
     // --- Thresholds ---
 
-    public int IdleThresholdMinutes { get; set; } = 15;
+    public int IdleThresholdMinutes { get; set; } = 30;
 
     public int GraceWindowSeconds { get; set; } = 60;
 
@@ -64,17 +60,22 @@ public sealed class PonctuelConfig
 
     public int MaxEventsPerDay { get; set; } = 30;
 
-    public bool BackdateCheckout { get; set; } = true;
-
     public int PollIntervalSeconds { get; set; } = 15;
 
     public int TickSeconds { get; set; } = 5;
 
-    /// <summary>Events older than this are sent through the manual endpoint so the server keeps the real time.</summary>
+    /// <summary>Remote desktop disconnect: wait this long for a reconnect before checking out. 15 min (2026-11-13): the user
+    /// closes and reopens the connection several times a day; with 2 min that left check-out/in pairs of seconds.</summary>
+    public int RemoteDisconnectGraceSeconds { get; set; } = 900;
 
-    public int ManualEventThresholdSeconds { get; set; } = 120;
-    /// <summary>Remote desktop disconnect: wait this long for a reconnect before checking out.</summary>
-    public int RemoteDisconnectGraceSeconds { get; set; } = 120;
+    /// <summary>With the daily target already reached, closing the remote desktop checks out at once (no grace): the laptop
+    /// may suspend seconds after the disconnect (2026-11-16 22:08, 2026-11-18 20:45) and the checkout would only go out on
+    /// the next wake-up (~03:00), leaving the day open.</summary>
+    public bool RemoteDisconnectEndsDoneDay { get; set; } = true;
+
+    /// <summary>Teams in red (meeting, call, presenting) checks in while checked out, even without input on this machine:
+    /// the meeting may be on another device (2026-11-11 14:30–15:39 was left out of the shadow day).</summary>
+    public bool TeamsMeetingChecksIn { get; set; } = true;
     /// <summary>A pause of the main loop longer than this means the machine was asleep (Modern Standby included).</summary>
     public int SleepGapSeconds { get; set; } = 120;
 
@@ -202,6 +203,15 @@ public sealed class WitnessSettings
     public string TeamsCloudContext { get; set; } = "teams.microsoft.com";
 
     public string? TeamsLogDirectory { get; set; }
+
+    /// <summary>
+    /// Account whose presence counts for the "horas válidas en Teams" (what the company checks): its position in the
+    /// Teams global-state line (1 = first). 0 = all accounts combined (a meeting in any of them counts).
+    /// </summary>
+    public int TeamsCompanyAccount { get; set; }
+
+    /// <summary>Red in Teams (meetings) also counts as "horas válidas": the company tool registers meetings. Off = only green.</summary>
+    public bool TeamsCountMeetings { get; set; } = true;
 
     public int FullscreenCapMinutes { get; set; } = 120;
 

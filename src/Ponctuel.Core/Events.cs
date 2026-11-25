@@ -80,7 +80,7 @@ public sealed record DrainResult(int Sent, int Skipped, int Remaining, string? S
 
 /// <summary>
 /// Write → send → verify (plan §9 items 7–8, §9.1.1).
-/// 1. append {pending} with Flush(true)   2. POST (automatic if fresh, manual with dateTime if not)
+/// 1. append {pending} with Flush(true)   2. POST to the automatic endpoint (the server stamps the time)
 /// 3. GET lastEvent to verify             4. append {sent}
 /// A crash between steps leaves the event pending; the next drain checks the server first so it is never duplicated.
 /// </summary>
@@ -158,7 +158,9 @@ public sealed class EventSender
                     skipped++;
                     continue;
                 }
-                if (last is not null && p.At < last.At)
+                // Stale = superseded by a mark made elsewhere (portal) after this decision. Our own earlier sends are
+                // stamped with their send time, so they can be later than a queued decision without superseding it.
+                if (last is not null && p.At < last.At && !IsOwn(last))
                 {
                     var why = $"stale: {p.Type.Label()} {p.At.ToLocalTime():dd/MM HH:mm} es anterior al último evento del servidor ({last.Type.Label()} {last.At.ToLocalTime():dd/MM HH:mm})";
                     Close(p, QueueOp.Skipped, why);
@@ -167,20 +169,14 @@ public sealed class EventSender
                     continue;
                 }
 
-                var age = _clock.Now - p.At;
-                var manual = age > TimeSpan.FromSeconds(_config.ManualEventThresholdSeconds);
-                var via = manual ? "manual" : "auto";
+                // Only the automatic endpoint: the server stamps the time of sending. A past time is not possible
+                // (the manual endpoint is for administrators only, verified 2026-11-04).
+                var late = _clock.Now - p.At;
+                const string via = "auto";
                 try
                 {
                     _log.Write(p.Type == EventType.CheckIn ? "CHECKIN_SEND" : "CHECKOUT_SEND",
-                        $"dateTime={p.At.ToLocalTime():HH:mm:ss}{(manual ? " (hora real, endpoint manual)" : "")} id={p.Id}");
-                    if (manual) await _api.CreateManualEventAsync(p.Type, p.At, userId, ct).ConfigureAwait(false);
-                    else await _api.CreateEventAsync(p.Type, ct).ConfigureAwait(false);
-                }
-                catch (ApiException ex) when (manual && ex.Forbidden && _config.FallbackToAutomaticWhenManualForbidden)
-                {
-                    _log.Write("MANUAL_FORBIDDEN", $"{ex.Message}: se envía como evento automático con la hora actual");
-                    via = "auto-fallback";
+                        $"decidido {p.At.ToLocalTime():HH:mm:ss}{(late > TimeSpan.FromMinutes(2) ? $", se registra con la hora actual ({Spanish.Duration(late)} después)" : "")} id={p.Id}");
                     await _api.CreateEventAsync(p.Type, ct).ConfigureAwait(false);
                 }
                 catch (ApiException ex) when (!ex.Transient && ex.Status is >= 400 and < 500 && ex.Status != 401)
@@ -225,11 +221,15 @@ public sealed class EventSender
         if (op != QueueOp.Sent) _log.Write("QUEUE_" + op.ToString().ToUpperInvariant(), $"{p.Type.Label()} {p.At:HH:mm:ss}: {reason}");
     }
 
+    bool IsOwn(ServerEvent e) =>
+        _history.ReadAll().Any(h => h.Type == e.Type && (h.At - e.At).Duration() < TimeSpan.FromMinutes(2));
+
     void Confirm(QueueRecord p, ServerEvent? server, string via)
     {
         _history.Append(new HistoryRecord
         {
-            Id = p.Id, Type = p.Type, At = via == "auto-fallback" && server is not null ? server.At : p.At,
+            // The time the server registered (the time of sending), not the decision time.
+            Id = p.Id, Type = p.Type, At = server?.At ?? _clock.Now,
             SentAt = _clock.Now, Via = via, Origin = p.Origin, Reason = p.Reason,
         });
         _state.Update(s =>

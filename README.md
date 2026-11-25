@@ -4,7 +4,7 @@ Check-in / check-out automático para `ponctuel.jalasoft.com`, según el plan `C
 
 > **Guía de uso paso a paso (sin tecnicismos): [`GUIA.md`](GUIA.md).**
 
-Un agente residente detecta la actividad real (teclado/mouse más testigos: micrófono/cámara, Teams, pantalla completa, Claude Code, builds). Marca con la hora real, avisa con notificaciones nativas y deja un registro propio para auditar contra el servidor. La contraseña nunca se guarda: cuando la sesión no se puede recuperar en silencio, pide iniciar sesión en una ventana con el portal real.
+Un agente residente detecta la actividad real (teclado/mouse más testigos: micrófono/cámara, Teams, pantalla completa, Claude Code, builds). Marca en el momento (Ponctuel no permite a usuarios normales registrar una hora pasada), avisa con notificaciones nativas y deja un registro propio para auditar contra el servidor. La contraseña nunca se guarda: cuando la sesión no se puede recuperar en silencio, pide iniciar sesión en una ventana con el portal real.
 
 ## Componentes
 
@@ -38,7 +38,7 @@ No requiere permisos de administrador. Para desinstalar: `scripts\uninstall.ps1 
 
 1. **Login:** cuando aparezca el aviso 🔑 (o con `ponctuel login`), iniciá sesión con *Your @jalasoft.com account*. La selección de cuenta se salta sola (`kc_idp_hint=jala-azure`).
 2. **Diagnóstico:** `ponctuel doctor` debe salir todo en ✓.
-3. **Prueba crítica (1 día, 2 eventos reales):** marcá tu entrada real con `ponctuel in` y tu salida real con `ponctuel out --at HH:mm`; la segunda usa el endpoint manual. Después compará con el portal. Si algo falla, marcá en el portal como siempre.
+3. **Prueba crítica (1 día, 2 eventos reales):** marcá tu entrada con `ponctuel in` y tu salida con `ponctuel out`. Después compará con el portal. Si algo falla, marcá en el portal como siempre.
 4. **Semana en sombra:** cada día compará `ponctuel today --shadow` con tu jornada real y ajustá los techos en `config.json` si hace falta.
 5. **Activar:** `ponctuel mode real` (pide escribir ACTIVAR). El primer día vigilalo y cerralo con `ponctuel audit`.
 
@@ -58,7 +58,7 @@ Bandeja: verde = dentro, gris = fuera, rojo = hace falta iniciar sesión o hay u
 
 | Archivo | Contenido |
 |---|---|
-| `config.json` | Parámetros (plan §4.2). Lunes a viernes 07:00–23:00, 8 h/40 h, umbral de 15 min, `Holidays` |
+| `config.json` | Parámetros (plan §4.2). Lunes a viernes 07:00–23:00, 8 h/40 h, pausa tolerada de 30 min (inactividad, bloqueo o suspensión), `Holidays` |
 | `token.dat` | Refresh token cifrado con DPAPI. La contraseña nunca se guarda |
 | `queue.jsonl` | Cola write-ahead: cada evento se escribe aquí antes de enviarse |
 | `events.jsonl` / `shadow.jsonl` | Registro propio de eventos confirmados / decisiones en modo sombra |
@@ -85,6 +85,6 @@ Modos de falla del fake: `5xx`, `timeout`, `401`, `429`, `drop` (acepta pero no 
 
 - `GET /api/v1/users/me` → `{ data: { _id } }` · `GET /api/v1/events/{userId}/lastEvent` → `{ data: evento }`
 - `POST /api/v1/events` `{ type, location, timezoneOffset, sourceApp }`. El portal manda `location: null` cuando falla el GPS.
-- `POST /api/v1/events/manual` `{ type, location: null, dateTime, timezoneOffset, sourceApp: "manual", userId }`
+- `POST /api/v1/events/manual` `{ type, location: null, dateTime, timezoneOffset, sourceApp: "manual", userId }` → **401 "Only administrators can create manual events"** para usuarios normales (04/11/2026). No se usa.
 - `sourceApp` ∈ `web | mobile | msteams | system | manual`. La UI muestra el origen de cada evento.
 - Cloudflare desafía al User-Agent por defecto de `curl`; `Ponctuel-Agent/x.y` (identificación honesta) pasa.

@@ -48,35 +48,36 @@ public class EngineTests
     }
 
     [Fact]
-    public void Idle_checkout_goes_through_grace_and_is_backdated_to_last_input()
+    public void Idle_checkout_goes_through_grace_and_is_stamped_when_decided()
     {
         CheckedInAt(T.At(8, 0));
         var lastInput = T.At(12, 0);
-        var grace = _engine.Tick(T.At(12, 15), lastInput, None, false);
+        Assert.Equal(DecisionKind.None, _engine.Tick(T.At(12, 29), lastInput, None, false).Kind);
+        var grace = _engine.Tick(T.At(12, 30), lastInput, None, false);
         Assert.Equal(DecisionKind.GraceStart, grace.Kind);
-        Assert.Equal(lastInput, grace.At);
-        Assert.Equal(DecisionKind.None, _engine.Tick(T.At(12, 15, 30), lastInput, None, false).Kind);
-        var checkout = _engine.Tick(T.At(12, 16), lastInput, None, false);
+        Assert.Equal(T.At(12, 30), grace.At);
+        Assert.Equal(DecisionKind.None, _engine.Tick(T.At(12, 30, 30), lastInput, None, false).Kind);
+        var checkout = _engine.Tick(T.At(12, 31), lastInput, None, false);
         Assert.Equal(DecisionKind.CheckOut, checkout.Kind);
-        Assert.Equal(lastInput, checkout.At);
+        Assert.Equal(T.At(12, 31), checkout.At);
     }
 
     [Fact]
     public void Input_during_grace_cancels_it()
     {
         CheckedInAt(T.At(8, 0));
-        Assert.Equal(DecisionKind.GraceStart, _engine.Tick(T.At(12, 15), T.At(12, 0), None, false).Kind);
-        Assert.Equal(DecisionKind.GraceCancel, _engine.Tick(T.At(12, 15, 20), T.At(12, 15, 18), None, false).Kind);
-        Assert.Equal(DecisionKind.None, _engine.Tick(T.At(12, 16, 30), T.At(12, 15, 18), None, false).Kind);
+        Assert.Equal(DecisionKind.GraceStart, _engine.Tick(T.At(12, 30), T.At(12, 0), None, false).Kind);
+        Assert.Equal(DecisionKind.GraceCancel, _engine.Tick(T.At(12, 30, 20), T.At(12, 30, 18), None, false).Kind);
+        Assert.Equal(DecisionKind.None, _engine.Tick(T.At(12, 31, 30), T.At(12, 30, 18), None, false).Kind);
     }
 
     [Fact]
     public void Stay_button_postpones_checkout()
     {
         CheckedInAt(T.At(8, 0));
-        Assert.Equal(DecisionKind.GraceStart, _engine.Tick(T.At(12, 15), T.At(12, 0), None, false).Kind);
-        _engine.Stay(T.At(12, 15, 30));
-        Assert.Null(RunUntil(T.At(12, 15, 35), T.At(12, 30), T.At(12, 0), _ => None, DecisionKind.CheckOut));
+        Assert.Equal(DecisionKind.GraceStart, _engine.Tick(T.At(12, 30), T.At(12, 0), None, false).Kind);
+        _engine.Stay(T.At(12, 30, 30));
+        Assert.Null(RunUntil(T.At(12, 30, 35), T.At(12, 59), T.At(12, 0), _ => None, DecisionKind.CheckOut));
     }
 
     [Fact]
@@ -93,7 +94,7 @@ public class EngineTests
         var meetingEnd = T.At(10, 45);
         var d = RunUntil(T.At(10, 0), T.At(11, 30), T.At(10, 0), now => now < meetingEnd ? [TeamsBusy] : None, DecisionKind.CheckOut);
         Assert.NotNull(d);
-        Assert.InRange(d!.At, meetingEnd.AddSeconds(-10), meetingEnd);
+        Assert.InRange(d!.At, meetingEnd, meetingEnd.AddMinutes(2));
     }
 
     static Vote TeamsGreen => TeamsWitness.Classify("Available", machineIdle: true, new WitnessSettings())!;
@@ -112,7 +113,7 @@ public class EngineTests
         CheckedInAt(T.At(9, 0));
         var d = RunUntil(T.At(12, 45), T.At(15, 0), T.At(12, 45), _ => [TeamsGreen], DecisionKind.CheckOut);
         Assert.NotNull(d);
-        Assert.InRange(d!.At, T.At(13, 44), T.At(13, 45));
+        Assert.InRange(d!.At, T.At(13, 45), T.At(13, 47));
     }
 
     [Fact]
@@ -126,12 +127,12 @@ public class EngineTests
     }
 
     [Fact]
-    public void Available_idle_is_a_weak_witness_capped_at_30_minutes()
+    public void Available_idle_is_a_weak_witness_that_does_not_extend_the_30_minute_pause()
     {
         CheckedInAt(T.At(8, 0));
         var d = RunUntil(T.At(10, 0), T.At(10, 45), T.At(10, 0), _ => [TeamsIdle], DecisionKind.GraceStart);
         Assert.NotNull(d);
-        Assert.InRange(d!.At, T.At(10, 29), T.At(10, 30));
+        Assert.Equal(T.At(10, 30), d!.At);
     }
 
     [Fact]
@@ -140,7 +141,7 @@ public class EngineTests
         CheckedInAt(T.At(8, 0));
         var d = RunUntil(T.At(18, 0), T.At(19, 30), T.At(18, 0), _ => [Build, Claude], DecisionKind.CheckOut);
         Assert.NotNull(d);
-        Assert.True(d!.At <= T.At(19, 0), "Claude cap (60m) bounds the stamped time");
+        Assert.True(d!.At <= T.At(19, 2), "Claude cap (60m) bounds the checkout");
     }
 
     [Fact]
@@ -175,7 +176,7 @@ public class EngineTests
         var d = _engine.Tick(T.At(23, 0, 5), T.At(22, 59, 50), None, false);
         Assert.Equal(DecisionKind.CheckOut, d.Kind);
         Assert.Equal("WORK_END", d.Code);
-        Assert.True(d.At <= T.At(23, 0));
+        Assert.Equal(T.At(23, 0, 5), d.At);
     }
 
     [Fact]
@@ -193,11 +194,38 @@ public class EngineTests
     }
 
     [Fact]
-    public void Lock_checks_out_but_respects_minimum_dwell()
+    public void Short_lock_is_work_and_does_not_check_out()
     {
-        _engine.Applied(new Decision(DecisionKind.CheckIn, T.At(8, 0), "", ""), T.At(8, 0));
-        Assert.Equal(DecisionKind.None, _engine.OnLock(T.At(8, 1)).Kind);
-        Assert.Equal(DecisionKind.CheckOut, _engine.OnLock(T.At(8, 10)).Kind);
+        CheckedInAt(T.At(9, 0));
+        Assert.Equal(DecisionKind.None, _engine.OnLock(T.At(10, 14)).Kind);
+        Assert.Null(RunUntil(T.At(10, 14), T.At(10, 27), T.At(10, 13, 50), _ => None, DecisionKind.CheckOut));
+        Assert.Equal(DecisionKind.None, _engine.OnSessionActive(T.At(10, 27), "desbloqueo de sesión").Kind);
+        Assert.True(_engine.State.CheckedIn);
+    }
+
+    [Fact]
+    public void Long_lock_checks_out_once_the_threshold_is_reached()
+    {
+        CheckedInAt(T.At(9, 0));
+        _engine.OnLock(T.At(10, 14));
+        Assert.Null(RunUntil(T.At(10, 14), T.At(10, 43), T.At(10, 13, 50), _ => None, DecisionKind.CheckOut));
+        var d = RunUntil(T.At(10, 43), T.At(10, 50), T.At(10, 13, 50), _ => None, DecisionKind.CheckOut);
+        Assert.NotNull(d);
+        Assert.InRange(d!.At, T.At(10, 44), T.At(10, 45));
+    }
+
+    [Fact]
+    public void While_locked_only_a_call_postpones_the_checkout()
+    {
+        CheckedInAt(T.At(9, 0));
+        _engine.OnLock(T.At(10, 0));
+        var d = RunUntil(T.At(10, 0), T.At(10, 40), T.At(10, 0), _ => [Claude, Build], DecisionKind.CheckOut);
+        Assert.NotNull(d);
+        Assert.InRange(d!.At, T.At(10, 30), T.At(10, 32));
+
+        _engine.OnSessionActive(T.At(11, 0), "desbloqueo");
+        _engine.OnLock(T.At(11, 0));
+        Assert.Null(RunUntil(T.At(11, 0), T.At(11, 50), T.At(11, 0), _ => [Mic], DecisionKind.CheckOut));
     }
 
     [Fact]
@@ -240,7 +268,7 @@ public class EngineTests
     // ---- 2026-10-14: Modern Standby overnight + remote desktop ----
 
     [Fact]
-    public void Work_day_left_open_overnight_is_closed_at_its_last_presence()
+    public void Work_day_left_open_overnight_is_closed_on_the_next_tick()
     {
         // Tuesday 13: check-in 22:12, last activity 22:30, then Modern Standby until Wednesday 08:57.
         _engine.Applied(new Decision(DecisionKind.CheckIn, T.At(22, 12, day: 13), "", ""), T.At(22, 12, day: 13));
@@ -248,7 +276,7 @@ public class EngineTests
         var d = _engine.Tick(T.At(8, 59, day: 14), T.At(8, 59, day: 14), None, false);
         Assert.Equal(DecisionKind.CheckOut, d.Kind);
         Assert.Equal("WORK_END", d.Code);
-        Assert.Equal(T.At(22, 30, day: 13), d.At);
+        Assert.Equal(T.At(8, 59, day: 14), d.At);
         _engine.Applied(d, T.At(8, 59, day: 14));
         // ...and the morning activity then checks in normally.
         Assert.NotNull(FirstCheckIn(T.At(9, 3, day: 14)));
@@ -265,13 +293,36 @@ public class EngineTests
     }
 
     [Fact]
-    public void Sleep_gap_checks_out_at_the_last_presence_before_sleeping()
+    public void Short_sleep_is_work_and_does_not_check_out()
+    {
+        CheckedInAt(T.At(9, 0));
+        _engine.Tick(T.At(12, 10), T.At(12, 10), None, false);
+        var d = _engine.OnResumeFromGap(T.At(12, 25), T.At(12, 12));
+        Assert.Equal(DecisionKind.None, d.Kind);
+        Assert.Equal("SLEEP_SHORT", d.Code);
+        Assert.Equal(DecisionKind.None, _engine.Tick(T.At(12, 25, 5), T.At(12, 25, 5), None, false).Kind);
+        Assert.True(_engine.State.CheckedIn);
+    }
+
+    [Fact]
+    public void Short_sleep_without_return_checks_out_once_the_threshold_is_reached()
+    {
+        CheckedInAt(T.At(9, 0));
+        _engine.Tick(T.At(12, 10), T.At(12, 10), None, false);
+        _engine.OnResumeFromGap(T.At(12, 25), T.At(12, 12));
+        var d = RunUntil(T.At(12, 25), T.At(12, 45), T.At(12, 10), _ => None, DecisionKind.CheckOut);
+        Assert.NotNull(d);
+        Assert.InRange(d!.At, T.At(12, 40), T.At(12, 42));
+    }
+
+    [Fact]
+    public void Long_sleep_checks_out_on_resume()
     {
         CheckedInAt(T.At(9, 0));
         _engine.Tick(T.At(12, 10), T.At(12, 10), None, false);
         var d = _engine.OnResumeFromGap(T.At(13, 30), T.At(12, 12));
         Assert.Equal(DecisionKind.CheckOut, d.Kind);
-        Assert.Equal(T.At(12, 10), d.At);
+        Assert.Equal(T.At(13, 30), d.At);
     }
 
     [Fact]
@@ -285,21 +336,70 @@ public class EngineTests
     }
 
     [Fact]
-    public void Remote_desktop_closed_for_good_checks_out_at_the_disconnect_time()
+    public void Remote_desktop_closed_for_good_checks_out_after_the_grace()
     {
         CheckedInAt(T.At(9, 0));
         _engine.OnRemoteDisconnect(T.At(9, 32, 48));
-        var d = RunUntil(T.At(9, 32, 50), T.At(9, 36), T.At(9, 32, 40), _ => None, DecisionKind.CheckOut);
+        var d = RunUntil(T.At(9, 32, 50), T.At(9, 50), T.At(9, 32, 40), _ => None, DecisionKind.CheckOut);
         Assert.NotNull(d);
         Assert.Equal("REMOTE_DISCONNECT", d!.Code);
-        Assert.Equal(T.At(9, 32, 48), d.At);
+        Assert.InRange(d.At, T.At(9, 47, 48), T.At(9, 47, 55)); // 15 min of grace
+    }
+
+    [Fact]
+    public void Remote_desktop_closed_with_the_day_done_checks_out_at_once()
+    {
+        // Real case 2026-11-18: closed at 20:45:07 with 8h done, the laptop suspended 9 s later.
+        CheckedInAt(T.At(9, 0));
+        var d = _engine.OnRemoteDisconnect(T.At(20, 45, 7), dayDone: true);
+        Assert.Equal(DecisionKind.CheckOut, d.Kind);
+        Assert.Equal(T.At(20, 45, 7), d.At);
+
+        _config.RemoteDisconnectEndsDoneDay = false;
+        var e = new DecisionEngine(_config, new WorkCalendar(_config));
+        e.Reconcile(true, T.At(9, 0), T.At(9, 0));
+        Assert.Equal(DecisionKind.None, e.OnRemoteDisconnect(T.At(20, 45, 7), dayDone: true).Kind);
+    }
+
+    [Fact]
+    public void Remote_desktop_reopened_within_15_min_leaves_no_marks()
+    {
+        // Real case 2026-11-12: closed 14:55, reopened 14:58 → with the old 2 min it checked out and in again.
+        CheckedInAt(T.At(9, 0));
+        _engine.OnRemoteDisconnect(T.At(14, 55, 28));
+        Assert.Null(RunUntil(T.At(14, 55, 30), T.At(14, 58, 45), T.At(14, 55, 20), _ => None, DecisionKind.CheckOut));
+        Assert.Equal(DecisionKind.None, _engine.OnSessionActive(T.At(14, 58, 47), "reconexión").Kind);
+    }
+
+    [Fact]
+    public void A_Teams_meeting_on_another_device_checks_in_and_out()
+    {
+        // Real case 2026-11-11: out since 14:05, meeting on the personal laptop 14:30–15:39, this machine untouched.
+        _engine.Applied(new Decision(DecisionKind.CheckOut, T.At(14, 5), "", ""), T.At(14, 5));
+        var lastInput = T.At(13, 29);
+        var meeting = (DateTimeOffset t) => t >= T.At(14, 30) && t < T.At(15, 39) ? [TeamsBusy] : None;
+        var d = RunUntil(T.At(14, 20), T.At(14, 40), lastInput, meeting, DecisionKind.CheckIn);
+        Assert.Equal("TEAMS_CHECKIN", d!.Code);
+        Assert.Equal(T.At(14, 30), d.At);
+        _engine.Applied(d, d.At);
+        Assert.Null(RunUntil(T.At(14, 30, 5), T.At(15, 38), lastInput, meeting, DecisionKind.CheckOut)); // the meeting holds
+        var o = RunUntil(T.At(15, 39), T.At(15, 45), lastInput, meeting, DecisionKind.CheckOut);
+        Assert.Equal("IDLE_CHECKOUT", o!.Code); // meeting over, nobody at this machine
+    }
+
+    [Fact]
+    public void A_Teams_meeting_does_not_check_in_when_disabled()
+    {
+        _config.TeamsMeetingChecksIn = false;
+        Assert.Null(RunUntil(T.At(14, 0), T.At(14, 30), T.At(9, 0), _ => [TeamsBusy], DecisionKind.CheckIn));
     }
 
     [Fact]
     public void Unlock_or_reconnect_checks_in_immediately_even_right_after_a_lock()
     {
         _engine.Applied(new Decision(DecisionKind.CheckIn, T.At(9, 0), "", ""), T.At(9, 0));
-        _engine.Applied(_engine.OnLock(T.At(10, 0)), T.At(10, 0));
+        _engine.OnLock(T.At(10, 0));
+        _engine.Applied(new Decision(DecisionKind.CheckOut, T.At(10, 0), "", ""), T.At(10, 0));
         var d = _engine.OnSessionActive(T.At(10, 1), "desbloqueo de sesión");
         Assert.Equal(DecisionKind.CheckIn, d.Kind);
         Assert.Equal("SESSION_CHECKIN", d.Code);

@@ -13,6 +13,8 @@ public sealed class AgentState
     public DateOnly? LastCanaryDay { get; set; }
     public DateOnly? MaxEventsAlertDay { get; set; }
     public DateOnly? DailyTargetNotifiedDay { get; set; }
+    /// <summary>"Marcar salida en X tiempo": a real checkout at this time, whatever the witnesses say.</summary>
+    public DateTimeOffset? ScheduledCheckOutAt { get; set; }
     public int DrainFailures { get; set; }
 }
 
@@ -68,6 +70,9 @@ public sealed class PauseState
 {
     public DateTimeOffset? Until { get; set; }
     public string? Reason { get; set; }
+    /// <summary>"Salir por X tiempo": a check-in is sent when the pause ends.</summary>
+    public bool CheckInAtEnd { get; set; }
+    public DateTimeOffset? Since { get; set; }
 
     public static PauseState Load(PonctuelPaths paths) => DurableFile.ReadJson<PauseState>(paths.Pause) ?? new PauseState();
     public void Save(PonctuelPaths paths) => DurableFile.WriteJson(paths.Pause, this);

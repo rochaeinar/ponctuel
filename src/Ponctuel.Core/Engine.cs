@@ -2,7 +2,7 @@ namespace Ponctuel.Core;
 
 public enum DecisionKind { None, CheckIn, GraceStart, GraceCancel, CheckOut, Alert }
 
-/// <summary>What the engine wants done. <see cref="At"/> is the time to stamp on the event (backdated checkouts).</summary>
+/// <summary>What the engine wants done. <see cref="At"/> is the decision time: the server stamps the time of sending.</summary>
 public sealed record Decision(DecisionKind Kind, DateTimeOffset At, string Code, string Detail)
 {
     public static Decision Nothing(string code = "", string detail = "") => new(DecisionKind.None, default, code, detail);
@@ -25,14 +25,19 @@ public sealed class EngineState
     public string? LastCapKey { get; set; }
     /// <summary>Remote desktop disconnected at this time; checkout only if it is not reconnected within the grace.</summary>
     public DateTimeOffset? RemoteDisconnectAt { get; set; }
+    /// <summary>Session locked (Win+L) since this time; cleared on unlock.</summary>
+    public DateTimeOffset? LockedAt { get; set; }
 }
 
 /// <summary>
 /// The state machine of plan §4 with the witness quorum of §5. Pure: no I/O, the clock comes in as arguments.
 ///  • Real input is the primary witness. Secondary witnesses can only postpone a checkout, up to their cap
-///    counted from the last real input, never trigger a check-in, never extend past WORK_END.
+///    counted from the last real input, never extend past WORK_END. The only one that checks in is Teams in a meeting
+///    (TeamsMeetingChecksIn): the meeting may be on another device.
 ///  • Outside the work window (Mon–Fri 07:00–23:00, holidays excluded) no automatic event is produced.
-///  • Checkouts are stamped with the last moment of presence (BackdateCheckout).
+///  • Marks carry the current time: Ponctuel only lets administrators register a past time (verified 2026-11-04).
+///  • A pause shorter than the idle threshold is work, whatever its cause: idle, Win+L or a short sleep (2026-11-04,
+///    decided from the shadow-vs-real report: 30 min matches the user's marks best).
 /// </summary>
 public sealed class DecisionEngine
 {
@@ -56,7 +61,10 @@ public sealed class DecisionEngine
         RollDay(now);
         var input = Max(lastInputAt, State.SyntheticInputAt);
         var idle = now - input;
-        return State.CheckedIn ? TickCheckedIn(now, input, idle, votes, paused) : TickCheckedOut(now, input, idle, paused);
+        // Locked screen: nobody is at this machine, so only a call (mic/cam, Teams in a meeting) still counts as presence.
+        if (State.LockedAt is not null)
+            votes = votes.Where(v => v.Witness == "miccam" || (v.Witness == "teams" && v.Strength >= Strength.Strong)).ToList();
+        return State.CheckedIn ? TickCheckedIn(now, input, idle, votes, paused) : TickCheckedOut(now, input, idle, votes, paused);
     }
 
     Decision TickCheckedIn(DateTimeOffset now, DateTimeOffset input, TimeSpan idle, IReadOnlyList<Vote> votes, bool paused)
@@ -68,10 +76,8 @@ public sealed class DecisionEngine
         {
             ClearGrace();
             State.RemoteDisconnectAt = null;
-            var dayEnd = _calendar.WorkEndOf(opened);
-            var presence = State.LastPresenceAt is { } p && p < dayEnd ? p : dayEnd;
-            return new Decision(DecisionKind.CheckOut, _config.BackdateCheckout ? presence : dayEnd, "WORK_END",
-                $"la jornada del {opened.LocalDateTime:dd/MM} quedó abierta: se cierra con la última presencia de ese día");
+            return new Decision(DecisionKind.CheckOut, now, "WORK_END",
+                $"la jornada del {opened.LocalDateTime:dd/MM} quedó abierta: se cierra ahora; pide la corrección de ese día en el portal");
         }
 
         // Remote desktop disconnected and not reconnected within the grace: checkout at the disconnect time.
@@ -81,7 +87,7 @@ public sealed class DecisionEngine
             if (_calendar.IsWithinWindow(gone))
             {
                 ClearGrace();
-                return new Decision(DecisionKind.CheckOut, gone, "REMOTE_DISCONNECT", $"escritorio remoto desconectado desde {gone.LocalDateTime:HH:mm:ss} sin reconexión");
+                return new Decision(DecisionKind.CheckOut, now, "REMOTE_DISCONNECT", $"escritorio remoto desconectado desde {gone.LocalDateTime:HH:mm:ss} sin reconexión");
             }
         }
 
@@ -91,9 +97,7 @@ public sealed class DecisionEngine
         if (_calendar.IsWorkDay(today) && now >= workEnd && (State.LastTransitionAt is null || State.LastTransitionAt < workEnd))
         {
             ClearGrace();
-            var presence = Max(input, State.LastPresenceAt);
-            var at = presence < workEnd ? presence : workEnd;
-            return new Decision(DecisionKind.CheckOut, _config.BackdateCheckout ? at : workEnd, "WORK_END", $"cierre forzado de la jornada ({workEnd:HH:mm})");
+            return new Decision(DecisionKind.CheckOut, now, "WORK_END", $"cierre forzado de la jornada ({workEnd:HH:mm})");
         }
 
         if (!_calendar.IsWithinWindow(now))
@@ -141,51 +145,81 @@ public sealed class DecisionEngine
         if (!DwellOk(now)) return Decision.Nothing();
         if (State.EventsToday >= _config.MaxEventsPerDay) return MaxEventsAlert(today);
 
-        var checkoutAt = _config.BackdateCheckout ? Max(input, State.LastPresenceAt) : now;
         if (State.GraceDeadline is null)
         {
             State.GraceDeadline = now.AddSeconds(_config.GraceWindowSeconds);
-            State.GraceCheckoutAt = checkoutAt;
-            return new Decision(DecisionKind.GraceStart, checkoutAt, "GRACE_START",
+            State.GraceCheckoutAt = now;
+            return new Decision(DecisionKind.GraceStart, now, "GRACE_START",
                 $"{Spanish.Duration(idle)} sin input, ningún testigo en contra{cappedNote}; {_config.GraceWindowSeconds}s para cancelar");
         }
         if (now >= State.GraceDeadline)
         {
-            var at = State.GraceCheckoutAt ?? checkoutAt;
             ClearGrace();
-            return new Decision(DecisionKind.CheckOut, at, "IDLE_CHECKOUT", $"inactividad{cappedNote}{(at < now ? " (backdated)" : "")}");
+            return new Decision(DecisionKind.CheckOut, now, "IDLE_CHECKOUT", $"inactividad desde {input.LocalDateTime:HH:mm}{cappedNote}");
         }
         return Decision.Nothing();
     }
 
-    Decision TickCheckedOut(DateTimeOffset now, DateTimeOffset input, TimeSpan idle, bool paused)
+    Decision TickCheckedOut(DateTimeOffset now, DateTimeOffset input, TimeSpan idle, IReadOnlyList<Vote> votes, bool paused)
     {
         ClearGrace();
-        if (!_calendar.IsWithinWindow(now) || paused || idle > ActiveWindow)
+        if (!_calendar.IsWithinWindow(now) || paused)
         {
             State.ActivityStart = null;
             return Decision.Nothing();
         }
-        State.ActivityStart ??= input;
-        if (input - State.ActivityStart < Debounce) return Decision.Nothing();
-        if (!DwellOk(now)) return Decision.Nothing();
-        if (State.EventsToday >= _config.MaxEventsPerDay) return MaxEventsAlert(DateOnly.FromDateTime(now.LocalDateTime));
-        return new Decision(DecisionKind.CheckIn, now, "ACTIVITY_CHECKIN", $"input sostenido desde {State.ActivityStart:HH:mm:ss}");
+        if (idle <= ActiveWindow)
+        {
+            State.ActivityStart ??= input;
+            if (input - State.ActivityStart >= Debounce && DwellOk(now))
+            {
+                if (State.EventsToday >= _config.MaxEventsPerDay) return MaxEventsAlert(DateOnly.FromDateTime(now.LocalDateTime));
+                return new Decision(DecisionKind.CheckIn, now, "ACTIVITY_CHECKIN", $"input sostenido desde {State.ActivityStart:HH:mm:ss}");
+            }
+        }
+        else State.ActivityStart = null;
+
+        // A meeting in Teams (already stable: the witness debounces it) is work even if it is on another device.
+        if (_config.TeamsMeetingChecksIn && DwellOk(now)
+            && votes.FirstOrDefault(v => v.Witness == "teams" && v.Strength >= Strength.Strong) is { } meeting)
+        {
+            if (State.EventsToday >= _config.MaxEventsPerDay) return MaxEventsAlert(DateOnly.FromDateTime(now.LocalDateTime));
+            State.SyntheticInputAt = now; // the idle time (and the witness caps) count from the start of the meeting
+            return new Decision(DecisionKind.CheckIn, now, "TEAMS_CHECKIN", $"Teams en reunión sin usar este equipo ({meeting.Detail})");
+        }
+        return Decision.Nothing();
     }
 
-    /// <summary>Win+L: immediate checkout (respecting dwell; otherwise the idle logic takes over and backdates).</summary>
+    /// <summary>
+    /// Win+L: no immediate checkout. Locking is a keystroke, so it is the last presence; if the lock lasts the idle
+    /// threshold, the idle logic checks out stamped with that time. A short lock (coffee) is work.
+    /// </summary>
     public Decision OnLock(DateTimeOffset now)
     {
         RollDay(now);
-        if (!State.CheckedIn || !_calendar.IsWithinWindow(now) || !DwellOk(now)) return Decision.Nothing();
-        if (State.EventsToday >= _config.MaxEventsPerDay) return MaxEventsAlert(DateOnly.FromDateTime(now.LocalDateTime));
-        return new Decision(DecisionKind.CheckOut, now, "LOCK_CHECKOUT", "bloqueo de sesión");
+        State.LockedAt = now;
+        if (!State.CheckedIn || !_calendar.IsWithinWindow(now)) return Decision.Nothing();
+        State.LastPresenceAt = Max(now, State.LastPresenceAt);
+        return Decision.Nothing("LOCK", $"pantalla bloqueada: salida solo si dura {_config.IdleThresholdMinutes} min o más, con la hora del bloqueo");
     }
 
-    /// <summary>Remote desktop disconnected: checkout only if not reconnected within RemoteDisconnectGraceSeconds (a quick reconnect, e.g. to change monitors, is not a departure).</summary>
-    public void OnRemoteDisconnect(DateTimeOffset now)
+    /// <summary>
+    /// Remote desktop disconnected: checkout only if not reconnected within RemoteDisconnectGraceSeconds (a quick reconnect
+    /// is not a departure). With the day's target already met (<paramref name="dayDone"/>) it is the end of the day: checkout
+    /// at once, before the machine can suspend.
+    /// </summary>
+    public Decision OnRemoteDisconnect(DateTimeOffset now, bool dayDone = false)
     {
-        if (State.CheckedIn) State.RemoteDisconnectAt ??= now;
+        RollDay(now);
+        if (!State.CheckedIn) return Decision.Nothing();
+        if (dayDone && _config.RemoteDisconnectEndsDoneDay && _calendar.IsWithinWindow(now))
+        {
+            ClearGrace();
+            State.RemoteDisconnectAt = null;
+            return new Decision(DecisionKind.CheckOut, now, "REMOTE_DISCONNECT", "escritorio remoto cerrado con el objetivo del día cumplido: salida inmediata");
+        }
+        State.RemoteDisconnectAt ??= now;
+        return Decision.Nothing();
     }
 
     /// <summary>
@@ -196,6 +230,7 @@ public sealed class DecisionEngine
     {
         RollDay(now);
         State.RemoteDisconnectAt = null;
+        State.LockedAt = null;
         if (State.CheckedIn)
         {
             State.LastPresenceAt = now;
@@ -208,19 +243,22 @@ public sealed class DecisionEngine
 
     /// <summary>
     /// The process did not run between <paramref name="lastAlive"/> and now: sleep, Modern Standby (which sends no suspend
-    /// notification to desktop apps), hibernation. Treated like a suspend that happened at the last sign of life.
+    /// notification to desktop apps), hibernation. Checkout at the last presence only if the absence reached the idle
+    /// threshold; a shorter one (screen off for a few minutes) is work, and the idle logic keeps watching from there.
     /// </summary>
     public Decision OnResumeFromGap(DateTimeOffset now, DateTimeOffset lastAlive)
     {
         if (!State.CheckedIn || !_calendar.IsWithinWindow(lastAlive)) return Decision.Nothing();
+        var presence = State.LastPresenceAt is { } p && p < lastAlive ? p : lastAlive;
+        if (now - presence < Threshold)
+            return Decision.Nothing("SLEEP_SHORT", $"suspensión corta ({lastAlive.LocalDateTime:HH:mm}–{now.LocalDateTime:HH:mm}): no se marca salida");
         ClearGrace();
         State.RemoteDisconnectAt = null;
-        var presence = State.LastPresenceAt is { } p && p < lastAlive ? p : lastAlive;
-        return new Decision(DecisionKind.CheckOut, _config.BackdateCheckout ? presence : lastAlive, "SLEEP_CHECKOUT",
+        return new Decision(DecisionKind.CheckOut, now, "SLEEP_CHECKOUT",
             $"el equipo estuvo suspendido de {lastAlive.LocalDateTime:HH:mm} a {now.LocalDateTime:HH:mm}");
     }
 
-    /// <summary>Suspend / shutdown / logoff: immediate and synchronous, dwell ignored.</summary>
+    /// <summary>Shutdown / logoff: immediate and synchronous, dwell ignored. (A suspend is judged on resume: OnResumeFromGap.)</summary>
     public Decision OnPowerDown(DateTimeOffset now, string why)
     {
         if (!State.CheckedIn || !_calendar.IsWithinWindow(now)) return Decision.Nothing();
@@ -232,9 +270,8 @@ public sealed class DecisionEngine
     public Decision CheckoutNow(DateTimeOffset now)
     {
         if (!State.CheckedIn) return Decision.Nothing();
-        var at = State.GraceCheckoutAt ?? now;
         ClearGrace();
-        return new Decision(DecisionKind.CheckOut, at, "TOAST_CHECKOUT", "pedido desde la notificación");
+        return new Decision(DecisionKind.CheckOut, now, "TOAST_CHECKOUT", "pedido desde la notificación");
     }
 
     /// <summary>"Sigo aquí": counts as an input now.</summary>

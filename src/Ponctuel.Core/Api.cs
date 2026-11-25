@@ -29,7 +29,6 @@ public sealed class ApiException(int status, string message, bool transient) : E
 {
     public int Status { get; } = status;
     public bool Transient { get; } = transient;
-    public bool Forbidden => Status is 403 or 405;
 }
 
 /// <summary>
@@ -37,7 +36,7 @@ public sealed class ApiException(int status, string message, bool transient) : E
 ///   GET  /api/v1/users/me                      -> { data: { _id, ... } }
 ///   GET  /api/v1/events/{userId}/lastEvent     -> { data: event }
 ///   POST /api/v1/events                        { type, location, timezoneOffset, sourceApp }
-///   POST /api/v1/events/manual                 { type, location:null, dateTime, timezoneOffset, sourceApp:"manual", userId }
+///   (POST /api/v1/events/manual exists but answers 401 "Only administrators can create manual events": not used.)
 ///   GET  /api/v1/users/{userId}/events?startDate=&endDate=&tz=   -> { data: [ { type, userDateTime, sourceApp, ... } ] }  (history)
 /// Verified against production (read-only, Rev. 7): lastEvent is a per-user state document, not an event: its createdAt
 /// is when that document was created (2024) and updatedAt is when it was last written. The real event time is the
@@ -81,15 +80,30 @@ public sealed class PonctuelApi
     }
 
     /// <summary>The user's events between two instants, ordered by real time (userDateTime).</summary>
+    /// <summary>
+    /// The user's events between two instants, ordered by real time (userDateTime). Paginated: without "limit" the server
+    /// silently returns only the 10 newest events (verified 2026-11-04: a week came back with 10 of 20). Pages of 100,
+    /// "skip" is the 1-based page number, same parameters as the portal.
+    /// </summary>
     public async Task<List<ServerEvent>> GetEventsAsync(string userId, DateTimeOffset from, DateTimeOffset to, CancellationToken ct)
     {
+        const int pageSize = 100;
         var tz = Uri.EscapeDataString(Offset(_clock.Now));
-        var path = $"api/v1/users/{Uri.EscapeDataString(userId)}/events?startDate={Iso(from)}&endDate={Iso(to)}&tz={tz}&";
-        var data = await SendAsync(HttpMethod.Get, path, null, ct).ConfigureAwait(false);
         var events = new List<ServerEvent>();
-        if (data.ValueKind == JsonValueKind.Array)
-            foreach (var item in data.EnumerateArray())
-                if (ParseEvent(item) is { } ev) events.Add(ev);
+        for (var page = 1; page <= 50; page++)
+        {
+            var path = $"api/v1/users/{Uri.EscapeDataString(userId)}/events?startDate={Iso(from)}&endDate={Iso(to)}&tz={tz}" +
+                       $"&limit={pageSize}&skip={page}&{Uri.EscapeDataString("orders[]")}=createdAt&";
+            var data = await SendAsync(HttpMethod.Get, path, null, ct).ConfigureAwait(false);
+            var count = 0;
+            if (data.ValueKind == JsonValueKind.Array)
+                foreach (var item in data.EnumerateArray())
+                {
+                    count++;
+                    if (ParseEvent(item) is { } ev) events.Add(ev);
+                }
+            if (count < pageSize) break;
+        }
         return events.Where(e => e.At >= from && e.At <= to).DistinctBy(e => e.Id ?? $"{e.Type}{e.At:O}").OrderBy(e => e.At).ToList();
     }
 
@@ -106,20 +120,6 @@ public sealed class PonctuelApi
             ["sourceApp"] = _config.SourceApp,
         };
         return ParseEvent(await SendAsync(HttpMethod.Post, "api/v1/events", body, ct).ConfigureAwait(false));
-    }
-
-    public async Task<ServerEvent?> CreateManualEventAsync(EventType type, DateTimeOffset at, string userId, CancellationToken ct)
-    {
-        var body = new JsonObject
-        {
-            ["type"] = type.Wire(),
-            ["location"] = null,
-            ["dateTime"] = at.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'"),
-            ["timezoneOffset"] = Offset(at),
-            ["sourceApp"] = "manual",
-            ["userId"] = userId,
-        };
-        return ParseEvent(await SendAsync(HttpMethod.Post, "api/v1/events/manual", body, ct).ConfigureAwait(false));
     }
 
     /// <summary>Events of the week (Monday–Sunday, local time) that contains <paramref name="day"/>.</summary>

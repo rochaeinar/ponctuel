@@ -93,6 +93,43 @@ public class TeamsTests : IDisposable
         Assert.Equal("Away", status);
     }
 
+    static string Global(DateTime utc, params string[] accounts) =>
+        $"{utc:yyyy-MM-dd'T'HH:mm:ss.ffffff}-04:00 0x000043e0 <INFO> native_modules::UserDataCrossCloudModule: BroadcastGlobalState: New Global State Event: UserDataGlobalState total number of users: {accounts.Length} "
+        + string.Join(" ", accounts.Select(a => $"{{ availability: {a}, unread notification count: 0 }}"));
+
+    [Fact]
+    public void Meeting_in_another_signed_in_account_counts_even_if_the_last_account_to_change_is_away()
+    {
+        // 2026-11-03 17:00–17:56: meeting in the 3rd account; the 4th one kept flipping Available/Away.
+        var now = DateTime.UtcNow;
+        var clock = new FakeClock(DateTimeOffset.UtcNow);
+        var file = Path.Combine(_dir, "MSTeams_2026-11-03_17-00-00.0001.log");
+        File.WriteAllLines(file, [
+            Line(now.AddMinutes(-20), "Busy"),
+            Global(now.AddMinutes(-20), "PresenceUnknown", "PresenceUnknown", "Busy", "Available"),
+            Line(now.AddMinutes(-10), "Away"),
+            Global(now.AddMinutes(-10), "PresenceUnknown", "PresenceUnknown", "Busy", "Away"),
+        ]);
+        File.SetLastWriteTimeUtc(file, now.AddMinutes(-10));
+
+        var witness = new TeamsWitness(new WitnessSettings { TeamsLogDirectory = _dir }, TimeSpan.FromMinutes(30), clock);
+        var vote = witness.Sample(new WitnessContext(clock.Now, TimeSpan.FromMinutes(40)), out var status);
+        Assert.Equal("Busy", status);
+        Assert.Equal(Strength.Strong, vote!.Strength);
+
+        File.AppendAllLines(file, [Line(now.AddMinutes(-5), "Available"), Global(now.AddMinutes(-5), "PresenceUnknown", "PresenceUnknown", "Available", "Away")]);
+        witness.Sample(new WitnessContext(clock.Now, TimeSpan.FromMinutes(40)), out status);
+        Assert.Equal("Available", status);
+    }
+
+    [Theory]
+    [InlineData("Available,Away,Busy", "Busy")]
+    [InlineData("PresenceUnknown,Away,Available", "Available")]
+    [InlineData("PresenceUnknown,Away", "Away")]
+    [InlineData("PresenceUnknown,PresenceUnknown", null)]
+    public void Aggregates_presence_across_accounts(string accounts, string? expected) =>
+        Assert.Equal(expected, TeamsWitness.Aggregate(accounts.Split(',')));
+
     [Fact]
     public void Missing_log_directory_does_not_throw()
     {

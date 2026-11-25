@@ -24,6 +24,22 @@ public static partial class Native
         return TimeSpan.FromMilliseconds(idleMs);
     }
 
+    [LibraryImport("kernel32.dll")]
+    private static partial uint SetThreadExecutionState(uint flags);
+
+    /// <summary>Asks Windows not to sleep while the returned scope lives (ES_CONTINUOUS | ES_SYSTEM_REQUIRED, this thread).
+    /// Modern Standby may still enter standby; it only helps.</summary>
+    public static IDisposable StayAwake()
+    {
+        SetThreadExecutionState(0x80000000 | 0x00000001);
+        return new Scope(() => SetThreadExecutionState(0x80000000));
+    }
+
+    sealed class Scope(Action dispose) : IDisposable
+    {
+        public void Dispose() => dispose();
+    }
+
     [LibraryImport("shell32.dll")]
     private static partial int SHQueryUserNotificationState(out int state);
 

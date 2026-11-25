@@ -48,6 +48,7 @@ sealed class Cli
             "status" => await StatusAsync(ct),
             "today" => await TodayAsync(ct),
             "week" => await WeekAsync(ct),
+            "teams" => Teams(),
             "pause" => Pause(),
             "resume" => Resume(),
             "log" => Log(),
@@ -69,15 +70,8 @@ sealed class Cli
 
     async Task<int> MarkAsync(EventType type, CancellationToken ct)
     {
-        var now = _s.Clock.Now;
-        var at = now;
-        if (Option("--at") is { } hhmm)
-        {
-            if (!TimeOnly.TryParse(hhmm, out var t)) return Fail("--at espera HH:mm");
-            var local = now.LocalDateTime.Date + t.ToTimeSpan();
-            at = new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local));
-            if (at > now) return Fail("--at no puede estar en el futuro");
-        }
+        if (Option("--at") is not null) return Fail("--at ya no existe: Ponctuel solo deja registrar con otra hora a los administradores");
+        var at = _s.Clock.Now;
 
         if (!_s.Calendar.IsWithinWindow(at) && !Flag("--yes"))
         {
@@ -87,7 +81,7 @@ sealed class Cli
             if (!Confirm($"{Capitalize(why)}. ¿Registrar {type.Label()} igual? [s/N] ")) return Fail("no se registró nada");
         }
 
-        var result = await _s.Sender.SubmitAsync(type, at, "cli", at == now ? "manual (CLI)" : $"manual (CLI, --at {at.LocalDateTime:HH:mm})", ct);
+        var result = await _s.Sender.SubmitAsync(type, at, "cli", "manual (CLI)", ct);
         AgentPipe.TrySend("ponctuel://refresh");
         switch (result.Outcome)
         {
@@ -271,6 +265,7 @@ sealed class Cli
         var day = DayArg(1);
         var shadow = Flag("--shadow");
         var marks = shadow ? _s.Reports.LocalMarks(true) : await _s.ServerMarksAsync(day, ct) ?? _s.Reports.LocalMarks();
+        UseFreshTeams();
         Console.WriteLine(_s.Reports.Week(day, marks, shadow));
         return 0;
     }
@@ -291,6 +286,7 @@ sealed class Cli
             day = DateOnly.FromDateTime(ISOWeek.ToDateTime(_s.Clock.Now.Year, week, DayOfWeek.Monday));
         else day = DayArg(1);
         var marks = await _s.ServerMarksAsync(day, ct) ?? _s.Reports.LocalMarks();
+        UseFreshTeams();
         var path = _s.Reports.Export(day, marks, format);
         Console.WriteLine($"Exportado: {path}");
         return 0;
@@ -298,7 +294,7 @@ sealed class Cli
 
     async Task<int> FixAsync(CancellationToken ct)
     {
-        if (Arg(1) is null) return Fail("uso: ponctuel fix <yyyy-MM-dd> [--push-queue] [--in HH:mm] [--out HH:mm]");
+        if (Arg(1) is null) return Fail("uso: ponctuel fix <yyyy-MM-dd> [--push-queue]");
         var day = DayArg(1);
         var did = false;
 
@@ -308,16 +304,8 @@ sealed class Cli
             var r = await _s.Sender.DrainAsync(ct);
             Console.WriteLine($"Cola: enviados {r.Sent}, omitidos {r.Skipped}, pendientes {r.Remaining}{(r.StopReason is null ? "" : $" ({r.StopReason})")}");
         }
-        foreach (var (flag, type) in new[] { ("--in", EventType.CheckIn), ("--out", EventType.CheckOut) })
-        {
-            if (Option(flag) is not { } hhmm) continue;
-            did = true;
-            var local = day.ToDateTime(TimeOnly.Parse(hhmm));
-            var at = new DateTimeOffset(local, TimeZoneInfo.Local.GetUtcOffset(local));
-            if (!Confirm($"Registrar {type.Label()} el {day:dd/MM} a las {hhmm} (evento manual con hora real). ¿Confirmás? [s/N] ")) continue;
-            var result = await _s.Sender.SubmitAsync(type, at, "cli", $"fix {day:yyyy-MM-dd}", ct);
-            Console.WriteLine($"{result.Outcome}: {result.Message}");
-        }
+        if (Option("--in") is not null || Option("--out") is not null)
+            return Fail("--in/--out ya no existen: una marca con otra hora solo la puede cargar un administrador de Ponctuel");
 
         var gapLog = new GapLog(_s.Paths);
         foreach (var gap in gapLog.On(day).Where(g => g.Resolution is null))
@@ -325,20 +313,14 @@ sealed class Cli
             did = true;
             Console.WriteLine();
             Console.WriteLine($"⚠️  Apagado inesperado entre {gap.From.ToLocalTime():HH:mm} y {gap.To.ToLocalTime():HH:mm} con la entrada abierta.");
-            Console.WriteLine($"   [1] Cerrar la entrada a las {gap.From.ToLocalTime():HH:mm} (último latido del agente)");
-            Console.WriteLine("   [2] Dejarlo como está (seguí trabajando durante el corte)");
+            Console.WriteLine($"   Si no trabajaste en ese rato, pide a un administrador de Ponctuel la salida de las {gap.From.ToLocalTime():HH:mm}.");
+            Console.WriteLine("   [1] Ya lo pedí / lo corregí   [2] Dejarlo como está (seguí trabajando durante el corte)");
             Console.Write("   Opción [1/2, Enter = no decidir ahora]: ");
             var choice = Console.ReadLine()?.Trim();
-            if (choice == "1")
-            {
-                var r = await _s.Sender.SubmitAsync(EventType.CheckOut, gap.From, "cli", "fix: cierre por apagado inesperado", ct);
-                Console.WriteLine($"   {r.Outcome}: {r.Message}");
-                if (r.Outcome is SubmitOutcome.Sent or SubmitOutcome.AlreadyInState)
-                    gapLog.Append(gap with { Resolution = $"cerrado {gap.From.ToLocalTime():HH:mm}" });
-            }
+            if (choice == "1") gapLog.Append(gap with { Resolution = $"corrección pedida (salida {gap.From.ToLocalTime():HH:mm})" });
             else if (choice == "2") gapLog.Append(gap with { Resolution = "se dejó como está" });
         }
-        if (!did) Console.WriteLine("Nada que corregir. Opciones: --push-queue, --in HH:mm, --out HH:mm");
+        if (!did) Console.WriteLine("Nada que corregir. Opción: --push-queue");
         Console.WriteLine(_s.Reports.Render(_s.Reports.Audit(day, _s.Reports.LocalMarks(), await _s.ServerMarksAsync(day, ct))));
         return 0;
     }
@@ -362,6 +344,53 @@ sealed class Cli
     }
 
     // ---------------- pause / mode ----------------
+
+    /// <summary>The agent's Teams history (it outlives Teams' log rotation) plus whatever the logs add now. Never written back.</summary>
+    TeamsPresenceLog FreshTeams()
+    {
+        var scratch = Path.Combine(Path.GetTempPath(), $"ponctuel-teams-{Environment.ProcessId}.json");
+        try
+        {
+            if (File.Exists(_s.Paths.TeamsPresence)) File.Copy(_s.Paths.TeamsPresence, scratch, overwrite: true);
+            var log = new TeamsPresenceLog(scratch, () => _s.Config.Witnesses.TeamsLogDirectory ?? TeamsWitness.DefaultLogDirectory,
+                () => _s.Config.Witnesses.TeamsCloudContext);
+            log.Poll(_s.Clock.Now);
+            return log;
+        }
+        finally
+        {
+            foreach (var f in new[] { scratch, scratch + ".bak", scratch + ".tmp" }) try { File.Delete(f); } catch { }
+        }
+    }
+
+    void UseFreshTeams()
+    {
+        var log = FreshTeams();
+        _s.Reports.TeamsValid = day => log.Day(day, _s.Clock.Now, _s.Config.Witnesses.TeamsCompanyAccount, _s.Config.Witnesses.TeamsCountMeetings) is { Spans.Count: > 0 } t ? t.Valid : null;
+    }
+
+    /// <summary>Teams presence of a day, read straight from the Teams logs.</summary>
+    int Teams()
+    {
+        var now = _s.Clock.Now;
+        var day = Arg(1) is { } a && DateOnly.TryParse(a, out var d) ? d : DateOnly.FromDateTime(now.LocalDateTime);
+        {
+            var log = FreshTeams();
+            var account = Option("--account") is { } o && int.TryParse(o, out var n) ? n : _s.Config.Witnesses.TeamsCompanyAccount;
+            var count = Flag("--con-reuniones") || _s.Config.Witnesses.TeamsCountMeetings;
+            var t = log.Day(day, now, account, count);
+            Console.WriteLine($"Teams {day:dd/MM/yyyy} ({(account == 0 ? "todas las cuentas" : $"cuenta {account}")})");
+            foreach (var s in t.Spans)
+                Console.WriteLine($"  {s.Start.ToLocalTime():HH:mm}–{s.End.ToLocalTime():HH:mm}  {Spanish.Duration(s.End - s.Start),8}  {TeamsPresenceLog.Label(s.Category)}");
+            Console.WriteLine();
+            foreach (var c in new[] { TeamsCategory.Available, TeamsCategory.Busy, TeamsCategory.Away, TeamsCategory.Offline })
+                Console.WriteLine($"  {TeamsPresenceLog.Label(c),-20} {Spanish.Duration(t.Of(c))}{(t.IsValid(c) ? "" : c == TeamsCategory.Busy ? "  (reuniones: no suman)" : "  (no válido)")}");
+            Console.WriteLine($"  {(count ? "Válido (verde + rojo)" : "Válido (solo verde)"),-20} {Spanish.Duration(t.Valid)}");
+            var accounts = log.CurrentAccounts(now);
+            if (accounts.Count > 1) Console.WriteLine($"\n  Cuentas ahora: {string.Join(" · ", accounts.Select(x => $"{x.Slot}: {x.Availability}"))}  (--account N para ver una sola)");
+            return 0;
+        }
+    }
 
     int Pause()
     {
@@ -564,16 +593,17 @@ sealed class Cli
     static int Help()
     {
         Console.WriteLine("""
-            ponctuel in [--at HH:mm] [--yes]   marcar entrada ya (o con hora real)
-            ponctuel out [--at HH:mm] [--yes]  marcar salida ya (o con hora real)
+            ponctuel in [--yes]                marcar entrada ahora
+            ponctuel out [--yes]               marcar salida ahora
             ponctuel status                    servidor + agente + sesión + cola
             ponctuel today [fecha] [--shadow]  resumen del día
             ponctuel week [fecha] [--shadow]   resumen semanal
+            ponctuel teams [fecha] [--account N] [--con-reuniones]  horas por estado de Teams (válido = verde; rojo aparte)
             ponctuel pause <min> [motivo]      no automatizar por N minutos
             ponctuel resume
             ponctuel log [fecha] [--tail N] [--grep texto]
             ponctuel audit [fecha]             reconciliación local vs servidor
-            ponctuel fix <fecha> [--push-queue] [--in HH:mm] [--out HH:mm]
+            ponctuel fix <fecha> [--push-queue]
             ponctuel export [--week N | fecha] [--format csv|md|html]
             ponctuel sync                      forzar el envío de la cola
             ponctuel doctor                    diagnóstico completo

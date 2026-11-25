@@ -50,14 +50,14 @@ Un día eliges marcar con el programa en vez del portal. **Estas marcas son real
 | Cuándo | Desde la bandeja (clic derecho) | Equivalente en consola |
 |---|---|---|
 | Al llegar | **Marcar entrada ahora** | `ponctuel in` |
-| Al irte | **Marcar con otra hora → Salida a las…** y eliges la hora real a la que te fuiste | `ponctuel out --at 18:00` |
+| Al irte | **Marcar salida ahora** | `ponctuel out` |
 
-Marcar desde la bandeja o desde la consola es exactamente lo mismo: las dos opciones guardan la marca, la envían y confirman con el servidor que quedó registrada. Si no hay conexión, la marca queda guardada con su hora y se envía sola después.
+Marcar desde la bandeja o desde la consola es exactamente lo mismo: las dos opciones guardan la marca, la envían y confirman con el servidor que quedó registrada. Si no hay conexión, la marca queda guardada y se envía sola después, **con la hora del envío**.
 
-Después **abre el portal** y confirma que aparecen las dos marcas con la hora correcta.
+Después **abre el portal** y confirma que aparecen las dos marcas.
 
-- Si la salida aparece con la hora que elegiste: ✅ Ponctuel acepta marcas con hora real.
-- Si aparece con la hora en que la enviaste: Ponctuel no deja registrar con hora real a usuarios normales. El programa igual funciona, pero las salidas por inactividad quedarían unos 15 minutos tarde. Avísame para ajustarlo.
+> **No se puede marcar con una hora pasada.** Ponctuel solo deja hacerlo a los administradores (verificado el 04/11/2026: responde *"Only administrators can create manual events"*). Si te olvidaste de marcar, pide la corrección como siempre.
+
 - Si algo sale mal, marcas en el portal como siempre y no pasa nada.
 
 ## Paso 4: Una semana observando
@@ -90,9 +90,11 @@ Para volver al modo sombra: `ponctuel mode shadow`.
 
 | Quiero… | Desde la bandeja (clic derecho) | En consola |
 |---|---|---|
-| Ver cómo va mi día | Clic izquierdo, o **Resumen de hoy** | `ponctuel today` |
+| Ver cómo va mi día (cuánto falta, a qué hora completas, la semana) | Clic o doble clic en el ícono, o **Resumen de hoy** | `ponctuel today` |
+| Ver mis horas válidas en Teams (verde y rojo cuentan; Ausente, Desconectado y sin datos no) | Tooltip del ícono (**Teams válido**), la tarjeta **Teams** de la vista Hoy (barra del día por estado, comparada con tus intervalos de Ponctuel; las reuniones salen aparte y la casilla **Sumar reuniones** decide si suman, encendida por defecto) y la tarjeta **Semana** (barra violeta por día) | `ponctuel teams [fecha] [--account N] [--con-reuniones]`; también sale en `ponctuel week` y en `ponctuel export` |
 | Marcar entrada / salida ya | **Marcar entrada ahora** / **Marcar salida ahora** | `ponctuel in` / `ponctuel out` |
-| Marcar con una hora pasada (me olvidé) | **Marcar con otra hora → Entrada a las… / Salida a las…** | `ponctuel in --at HH:mm` / `ponctuel out --at HH:mm` |
+| Salir un rato y que vuelva a marcar entrada solo (almuerzo, trámite, cita) | **Salir por… → 15 min / 30 min / 45 min / 1 hora / 1 h 30 min / 2 horas**. Marca la salida ya y la entrada cuando se cumple el tiempo. Si vuelves antes: **Salir por… → Volver ahora**; si no vas a volver: **Cancelar el regreso programado** | — |
+| Irme a una hora fija aunque siga en una reunión o con el equipo en uso | **Marcar salida en… → 15 min … 3 horas**. Marca la salida real a esa hora sin importar los testigos (Teams, micrófono, Claude, builds). Avisa 5 min antes, y después no vuelve a marcar entrada sola el resto del día (**Reanudar** lo deshace). **Cancelar la salida programada** si cambias de idea | — |
 | Que no marque nada por un rato (almuerzo largo, trámite) | **Pausar automatización → 30 / 60 / 90 / 120 min** | `ponctuel pause 90` |
 | Cancelar la pausa | **Reanudar** | `ponctuel resume` |
 | Iniciar sesión | **Iniciar sesión…** | `ponctuel login` |
@@ -110,22 +112,25 @@ Para volver al modo sombra: `ponctuel mode shadow`.
 | Aviso | Qué hacer |
 |---|---|
 | ⏳ *Vas a marcar salida por inactividad en 60 s* | Si sigues trabajando (por ejemplo leyendo), toca **Sigo aquí**. Si te vas, toca **Marcar ahora** o no hagas nada |
-| 🎯 *Cumpliste las 8 horas de hoy* | Solo informativo. Llega una vez por día, cuando tus horas reales llegan a 8. Se desactiva con `"NotifyDailyTarget": false` en `config.json` |
+| 🎯 *Cumpliste las 8 horas de hoy* | Aparece cuando llegas a 8 h y **se queda en pantalla hasta que marques tu salida**; trae el botón **Marcar salida**. Se desactiva en Configuración → Horario |
 | 🎙️ *Salida pospuesta* | Nada: el programa detectó una reunión, el micrófono o Teams y no te saca |
 | 🔑 *Iniciá sesión en Ponctuel* | Toca **Iniciar sesión**. Tus marcas se guardan mientras tanto y no se pierden. Se repite cada 30 min hasta resolverlo |
-| ⚠️ *No pude registrar tu entrada/salida* | Nada: se reintenta solo con la hora real |
-| ⚠️ *Apagado inesperado con la entrada abierta* | Se cortó la luz o se apagó de golpe. Corre `ponctuel fix <fecha>` y elige qué hacer con ese rato |
+| ⚠️ *No pude registrar tu entrada/salida* | Nada: se reintenta solo. Queda registrada con la hora en que por fin se envía |
+| ⚠️ *Apagado inesperado con la entrada abierta* | Se cortó la luz o se apagó de golpe. Si no trabajaste en ese rato, pide la corrección a un administrador; `ponctuel fix <fecha>` te dice la hora exacta |
 | 🛑 *Ponctuel no está corriendo* | El programa se cerró y no pudo volver a abrirse solo. Mientras tanto marca en el portal y avísame |
 
 ### Cuándo marca solo
 
 - Solo **de lunes a viernes, de 07:00 a 23:00**. Sábados, domingos y feriados no marca nada.
-- **Entrada:** cuando empiezas a usar la computadora.
-- **Salida:** tras 15 minutos sin tocar el teclado ni el mouse, con la **hora real** en que dejaste de usarla. No sale si estás en una reunión (micrófono, cámara o Teams ocupado), presentando, o si Claude Code o un build siguen trabajando, siempre dentro de un límite de tiempo razonable.
-- **Bloquear la pantalla** (Win+L), suspender (también la suspensión moderna de la laptop) o apagar marca la salida al momento, con la hora de tu última actividad.
-- **Escritorio remoto:** cerrar la conexión marca la salida solo si no te reconectas en 2 minutos (cerrar y abrir para cambiar de monitores no cuenta como irte).
+- **Entrada:** cuando empiezas a usar la computadora, o cuando Teams se pone en rojo (ver abajo).
+- **Salida:** tras 30 minutos sin tocar el teclado ni el mouse. Queda registrada **a la hora en que se envía** (unos 30 minutos después de que dejaste de usarla): Ponctuel no permite registrar una hora pasada. No sale si estás en una reunión (micrófono, cámara o Teams ocupado), presentando, o si Claude Code o un build siguen trabajando, siempre dentro de un límite de tiempo razonable.
+- **Las pausas de menos de 30 minutos cuentan como trabajo**, sea cual sea el motivo: un café sin tocar la computadora, **bloquear la pantalla** (Win+L) o que la laptop se **suspenda** (también la suspensión moderna). Si la pausa llega a 30 minutos, marca la salida en ese momento. Con la pantalla bloqueada solo una llamada (micrófono, cámara o Teams en reunión) la sigue postergando. El tiempo se cambia en Configuración → Detección → *Inactividad para marcar salida*.
+- **Apagar la computadora o cerrar la sesión de Windows** marca la salida al momento.
+- **Escritorio remoto:** cerrar la conexión marca la salida solo si no te reconectas en **15 minutos** (cerrar y volver a abrir no cuenta como irte). Se cambia en Configuración → Detección → *Escritorio remoto: tiempo para marcar salida*. **Excepción:** si ya cumpliste las horas del día, cerrarlo marca la salida al instante, porque la laptop puede dormirse segundos después (Configuración → Detección → *Escritorio remoto: salida inmediata con las horas cumplidas*).
+- **Reunión en Teams:** si estás fuera y Teams se pone en rojo (reunión, llamada, presentando), marca entrada aunque no uses esta computadora, porque la reunión puede ser en otra. Al terminar, si no la usaste, marca salida. Se apaga en Configuración → Detección → *Una reunión en Teams marca entrada*.
 - **Desbloquear o reconectarte** marca la entrada al momento, sin esperar a que uses el mouse.
-- Si la jornada de un día quedó abierta (por ejemplo, la computadora se durmió antes de las 23:00), al día siguiente se cierra con la hora de tu última actividad de ese día.
+- **Suspensión larga:** como no se puede registrar una hora pasada, la salida queda con la hora en que la laptop despierta. Si la cierras al irte, marca salida antes (bandeja → **Marcar salida ahora**) o pide la corrección después.
+- Si la jornada de un día quedó abierta (por ejemplo, la computadora se durmió antes de las 23:00), al día siguiente se cierra apenas despierta, con esa hora. Pide la corrección de ese día.
 - A las **23:00** cierra la jornada si quedó abierta.
 
 Si cierras el programa desde **Salir**, deja de marcar hasta el próximo inicio de sesión y te lo recuerda. Para un rato sin marcar es mejor **Pausar automatización**.

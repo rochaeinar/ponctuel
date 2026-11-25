@@ -69,14 +69,18 @@ app.MapGet("/api/v1/events/{userId}/lastEvent", (HttpContext ctx, string userId)
 });
 
 // Like production: history with userDateTime (the real event time), newest first.
-app.MapGet("/api/v1/users/{userId}/events", (HttpContext ctx, string userId, string startDate, string endDate) =>
+// Like production: newest first, paginated, and WITHOUT "limit" only the 10 newest are returned ("skip" = 1-based page).
+app.MapGet("/api/v1/users/{userId}/events", (HttpContext ctx, string userId, string startDate, string endDate, int? limit, int? skip) =>
 {
     if (!backend.Authorized(ctx)) return Results.Unauthorized();
     var from = DateTimeOffset.Parse(startDate);
     var to = DateTimeOffset.Parse(endDate);
+    var size = limit ?? 10;
+    var page = Math.Max(1, skip ?? 1);
     var events = backend.Events(userId)
         .Where(e => DateTimeOffset.Parse(e["userDateTime"]!.GetValue<string>()) is var at && at >= from && at <= to)
-        .OrderByDescending(e => e["createdAt"]!.GetValue<string>()).ToList();
+        .OrderByDescending(e => e["createdAt"]!.GetValue<string>())
+        .Skip((page - 1) * size).Take(size).ToList();
     return Results.Json(new { data = events, removedRecordsDueToCheckoutLimit = false });
 });
 
@@ -90,17 +94,9 @@ app.MapPost("/api/v1/events", async (HttpContext ctx) =>
     return Results.Json(new { data = ev });
 });
 
-app.MapPost("/api/v1/events/manual", async (HttpContext ctx) =>
-{
-    if (!backend.Authorized(ctx)) return Results.Unauthorized();
-    if ((string?)ctx.Items["fault"] == "forbidManual") return Results.Json(new { error = "forbidden" }, statusCode: 403);
-    var body = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
-    if (body?["type"]?.GetValue<string>() is not ("checkIn" or "checkOut")) return Results.BadRequest(new { error = "type" });
-    if (!DateTimeOffset.TryParse(body["dateTime"]?.GetValue<string>(), out var at)) return Results.BadRequest(new { error = "dateTime" });
-    var ev = backend.Add(body["userId"]?.GetValue<string>() ?? FakeBackend.UserId, body["type"]!.GetValue<string>(), at, "manual",
-        persist: (string?)ctx.Items["fault"] != "drop");
-    return Results.Json(new { data = ev });
-});
+// Like production for a regular user (verified 2026-11-04): only administrators can register a past time.
+app.MapPost("/api/v1/events/manual", () =>
+    Results.Json(new { error = new { code = 401, message = "Only administrators can create manual events", details = Array.Empty<string>() } }, statusCode: 401));
 
 // ---- Fake portal: emulates the SPA storing the oidc user in sessionStorage after login (exercises the WebView2 capture) ----
 app.MapGet("/", (HttpContext ctx) =>
@@ -161,8 +157,11 @@ public sealed class FakeBackend
         return TokenResponse(refresh);
     }
 
+    public int TokenRequests { get; private set; }
+
     public object? Rotate(string refreshToken)
     {
+        TokenRequests++;
         if (!_refresh.TryRemove(refreshToken, out _)) return null;
         RefreshCount++;
         var next = "rt-" + Guid.NewGuid().ToString("N");

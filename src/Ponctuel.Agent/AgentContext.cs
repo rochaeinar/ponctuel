@@ -13,6 +13,7 @@ sealed class AgentContext : ApplicationContext
     PonctuelServices _s;
     DecisionEngine _engine;
     WitnessPanel _panel;
+    readonly TeamsPresenceLog _teams;
     readonly Notifier _notifier;
     readonly NotifyIcon _tray;
     readonly PipeServer _pipe;
@@ -45,6 +46,9 @@ sealed class AgentContext : ApplicationContext
         _s = new PonctuelServices("agent");
         _engine = new DecisionEngine(_s.Config, _s.Calendar);
         _panel = WitnessPanel.CreateDefault(_s.Config, _s.Log, _s.Clock);
+        _teams = new TeamsPresenceLog(_s.Paths.TeamsPresence,
+            () => _s.Config.Witnesses.TeamsLogDirectory ?? TeamsWitness.DefaultLogDirectory,
+            () => _s.Config.Witnesses.TeamsCloudContext);
         _notifier = new Notifier(_s.Log);
         _tray = new NotifyIcon { Visible = true, Text = "Ponctuel", Icon = Icons.For(Icons.Out, _s.Config.DryRun) };
         _notifier.Fallback += (title, body) => _ui.Post(_ => _tray.ShowBalloonTip(10_000, title, body, ToolTipIcon.Info), null);
@@ -54,6 +58,7 @@ sealed class AgentContext : ApplicationContext
             if (AuthState.Load(_s.Paths).Status == AuthStatus.LoginRequired) _ = OpenLoginAsync(silent: false);
             else ShowToday();
         };
+        _tray.MouseDoubleClick += (_, e) => { if (e.Button == MouseButtons.Left) ShowToday(); };
         BuildMenu();
         _pipe = new PipeServer(msg => _ui.Post(_ => _ = HandleUriAsync(msg), null));
         _power = new PowerWindow(OnShutdown, OnSessionEnded);
@@ -166,6 +171,9 @@ sealed class AgentContext : ApplicationContext
         await NightlyAuditAsync(now);
         if (now - _serverWeekAt >= TimeSpan.FromMinutes(1)) await RefreshServerWeekAsync(now);
         NotifyDailyTarget(now);
+        await Task.Run(() => _teams.Poll(now)); // the first call reads every Teams log (a few MB)
+        await ScheduledReturnTickAsync(now);
+        await ScheduledCheckOutTickAsync(now);
         UpdateTray();
     }
 
@@ -187,6 +195,7 @@ sealed class AgentContext : ApplicationContext
         Decision d;
         lock (_engineGate) d = _engine.OnResumeFromGap(now, last);
         if (d.Kind == DecisionKind.CheckOut) await ExecuteAsync(d, now);
+        else if (d.ShouldLog) _s.Log.Write(d.Code, d.Detail);
     }
 
     // =====================================================================================
@@ -203,12 +212,13 @@ sealed class AgentContext : ApplicationContext
                     _s.Log.Write("WITNESS_VETO", d.Detail);
                     _notifier.Show("veto", "🎙️ Salida pospuesta", d.Detail, silent: true);
                 }
+                else if (d.Code is "LOCK" or "SLEEP_SHORT") _s.Log.Write(d.Code, d.Detail);
                 return;
             case DecisionKind.GraceStart:
                 _s.Log.Write("WITNESS_CHECK", string.Join(" ", _witnessStatus.Select(kv => $"{kv.Key}={kv.Value}")));
                 _s.Log.Write("GRACE_START", d.Detail);
                 _notifier.Show("grace", $"⏳ Vas a marcar salida por inactividad en {_s.Config.GraceWindowSeconds}s",
-                    $"Se registraría con la hora {d.At.ToLocalTime():HH:mm} (último momento de actividad).{Shadow()}",
+                    $"{Spanish.Duration(idle)} sin actividad. La salida se registra con la hora del envío.{Shadow()}",
                     persistent: true, silent: false,
                     new ToastButton("Sigo aquí", "ponctuel://stay"), new ToastButton("Marcar ahora", "ponctuel://checkout-now"));
                 return;
@@ -274,9 +284,9 @@ sealed class AgentContext : ApplicationContext
         {
             _notifier.Remove("queued");
             _ = RefreshTrayFromServerAsync();
-            var late = _s.Clock.Now - p.At > TimeSpan.FromMinutes(2) ? " (enviado con la hora real)" : "";
-            _notifier.Show("event", $"{(p.Type == EventType.CheckIn ? "✅" : "🚪")} {p.Type.Label()} registrado — {p.At.ToLocalTime():HH:mm}",
-                via == "auto-fallback" ? "El servidor no permitió la hora real: se registró con la hora actual." : $"Confirmado por el servidor{late}.");
+            var at = server?.At ?? _s.Clock.Now;
+            _notifier.Show("event", $"{(p.Type == EventType.CheckIn ? "✅" : "🚪")} {p.Type.Label()} registrado — {at.ToLocalTime():HH:mm}",
+                "Confirmado por el servidor.");
             UpdateTray();
         }, null);
     }
@@ -302,7 +312,7 @@ sealed class AgentContext : ApplicationContext
         _s.State.Update(st => st.DrainFailures = _drainFailures);
         if (r.Error is not null) HandleFailure(r.Error, "cola");
         if (_drainFailures == 10)
-            _notifier.Show("queued", $"⚠️ {r.Remaining} evento(s) sin enviar", $"Último motivo: {r.StopReason}. Siguen guardados con su hora real; reintento cada 15 min.",
+            _notifier.Show("queued", $"⚠️ {r.Remaining} evento(s) sin enviar", $"Último motivo: {r.StopReason}. Siguen guardados; se registran con la hora del envío. Reintento cada 15 min.",
                 persistent: true, silent: false, new ToastButton("Ver estado", "ponctuel://status"));
     }
 
@@ -462,22 +472,32 @@ sealed class AgentContext : ApplicationContext
     }
 
     /// <summary>06:30 on work days: validate the session before the day starts (plan §10.6).</summary>
+    DateTimeOffset _nextCanary = DateTimeOffset.MinValue;
+
     async Task CanaryAsync(DateTimeOffset now)
     {
         var today = DateOnly.FromDateTime(now.LocalDateTime);
         if (!_s.Calendar.IsWorkDay(today) || now.LocalDateTime.TimeOfDay < TimeSpan.Parse(_s.Config.CanaryCheckTime)) return;
-        if (_s.State.Load().LastCanaryDay == today) return;
-        _s.State.Update(st => st.LastCanaryDay = today);
-        if (AuthState.Load(_s.Paths).Status != AuthStatus.Ok) return; // the ladder is already working on it
+        if (_s.State.Load().LastCanaryDay == today || now < _nextCanary) return;
+        if (AuthState.Load(_s.Paths).Status != AuthStatus.Ok)
+        {
+            _s.State.Update(st => st.LastCanaryDay = today); // the ladder is already working on it
+            return;
+        }
         try
         {
             await _s.Auth.GetAccessTokenAsync(_stop.Token, forceRefresh: true);
             await _s.Api.GetMeAsync(_stop.Token);
+            _s.State.Update(st => st.LastCanaryDay = today);
             _s.Log.Write("CANARY_OK", "sesión válida para la jornada");
         }
         catch (Exception ex)
         {
-            _s.Log.Write("CANARY_FAIL", ex.Message);
+            // Right after waking up the network is often not ready yet: a transient failure is retried in 5 minutes.
+            var transient = ex is AuthTransientException or ApiException { Transient: true };
+            if (transient) _nextCanary = now.AddMinutes(5);
+            else _s.State.Update(st => st.LastCanaryDay = today);
+            _s.Log.Write("CANARY_FAIL", $"{ex.Message}{(transient ? " (se reintenta en 5 min)" : "")}");
             HandleFailure(ex, "canario");
         }
     }
@@ -515,7 +535,7 @@ sealed class AgentContext : ApplicationContext
     // =====================================================================================
 
     /// <summary>
-    /// Win+L: immediate checkout. Remote desktop / console disconnect: checkout only if not reconnected within the grace
+    /// Win+L: checkout only if the lock lasts the idle threshold (engine). Remote desktop / console disconnect: checkout only if not reconnected within the grace
     /// (closing and reopening RDP to change monitors is not a departure). Unlock / reconnect: immediate check-in.
     /// </summary>
     void OnSessionSwitch(object? sender, SessionSwitchEventArgs e)
@@ -533,9 +553,36 @@ sealed class AgentContext : ApplicationContext
                         lock (_engineGate) d = _engine.OnLock(now);
                         break;
                     case SessionSwitchReason.RemoteDisconnect or SessionSwitchReason.ConsoleDisconnect:
-                        lock (_engineGate) _engine.OnRemoteDisconnect(now);
-                        _s.Log.Write("SESSION", $"{reason}: salida solo si no se reconecta en {_s.Config.RemoteDisconnectGraceSeconds}s");
+                    {
+                        var today = DateOnly.FromDateTime(now.LocalDateTime);
+                        var done = Timesheet.Build(today, _serverWeek ?? [], now).Worked >= TimeSpan.FromHours(_s.Config.DailyTargetHours);
+                        lock (_engineGate) d = _engine.OnRemoteDisconnect(now, done);
+                        if (d.Kind != DecisionKind.CheckOut)
+                        {
+                            _s.Log.Write("SESSION", $"{reason}: salida solo si no se reconecta en {_s.Config.RemoteDisconnectGraceSeconds}s");
+                            return;
+                        }
+                        _s.Log.Write("SESSION", $"{reason}: objetivo del día cumplido, salida inmediata");
+                        // The laptop may suspend a few seconds after the disconnect: send right away and time it. In shadow
+                        // mode a read-only call (users/me) measures whether a real send would have made it before sleeping.
+                        using (Native.StayAwake())
+                        {
+                            var clock = Stopwatch.StartNew();
+                            await HandleDecisionAsync(d, now, TimeSpan.Zero);
+                            if (_s.Config.DryRun)
+                            {
+                                try
+                                {
+                                    clock.Restart();
+                                    await _s.Api.GetMeAsync(_stop.Token);
+                                    _s.Log.Write("REMOTE_END_PROBE", $"prueba de red (users/me) respondió en {clock.ElapsedMilliseconds} ms: una salida real habría llegado");
+                                }
+                                catch (Exception ex) { _s.Log.Write("REMOTE_END_PROBE", $"prueba de red falló tras {clock.ElapsedMilliseconds} ms: {ex.Message}"); }
+                            }
+                            else _s.Log.Write("REMOTE_END_TIMING", $"envío de la salida en {clock.ElapsedMilliseconds} ms");
+                        }
                         return;
+                    }
                     case SessionSwitchReason.SessionUnlock or SessionSwitchReason.RemoteConnect or SessionSwitchReason.ConsoleConnect or SessionSwitchReason.SessionLogon:
                         _s.Log.Write("SESSION", $"{reason}");
                         lock (_engineGate) d = _engine.OnSessionActive(now, reason switch
@@ -557,7 +604,13 @@ sealed class AgentContext : ApplicationContext
 
     void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
-        if (e.Mode == PowerModes.Suspend) OnShutdown("suspensión");
+        // A suspend is not a departure by itself: on resume the clock jump is judged against the idle threshold
+        // (DetectSleepGapAsync), like Modern Standby, which sends no event at all.
+        if (e.Mode == PowerModes.Suspend)
+        {
+            _s.Log.Write("POWER_DOWN", $"suspensión: salida solo si dura {_s.Config.IdleThresholdMinutes} min o más");
+            WriteHeartbeat(_s.Clock.Now, cleanExit: false);
+        }
         else if (e.Mode == PowerModes.Resume)
         {
             _s.Log.Write("RESUME", "el equipo volvió de suspensión: reconciliar");
@@ -653,6 +706,21 @@ sealed class AgentContext : ApplicationContext
             case "status":
                 ShowToday();
                 break;
+            case "checkout":
+                await ManualAsync(EventType.CheckOut);
+                break;
+            case "checkin":
+                await ManualAsync(EventType.CheckIn);
+                break;
+            case "return-now":
+                await ReturnNowAsync();
+                break;
+            case "return-cancel":
+                CancelReturn("notificación");
+                break;
+            case "checkout-cancel":
+                CancelScheduledCheckOut("notificación");
+                break;
             case "refresh":
                 _serverWeekAt = DateTimeOffset.MinValue;
                 _lastReconcile = DateTimeOffset.MinValue;
@@ -699,10 +767,22 @@ sealed class AgentContext : ApplicationContext
         menu.Items.Add("Resumen de hoy", null, (_, _) => ShowToday());
         menu.Items.Add("Marcar entrada ahora", null, async (_, _) => await ManualAsync(EventType.CheckIn));
         menu.Items.Add("Marcar salida ahora", null, async (_, _) => await ManualAsync(EventType.CheckOut));
-        var at = new ToolStripMenuItem("Marcar con otra hora");
-        at.DropDownItems.Add("Entrada a las…", null, async (_, _) => await ManualAtAsync(EventType.CheckIn));
-        at.DropDownItems.Add("Salida a las…", null, async (_, _) => await ManualAtAsync(EventType.CheckOut));
-        menu.Items.Add(at);
+        var away = new ToolStripMenuItem("Salir por…");
+        foreach (var (label, m) in new[] { ("15 min", 15), ("30 min", 30), ("45 min", 45), ("1 hora", 60), ("1 h 30 min", 90), ("2 horas", 120) })
+            away.DropDownItems.Add(label, null, async (_, _) => await LeaveForAsync(m));
+        away.DropDownItems.Add(new ToolStripSeparator());
+        var backNow = new ToolStripMenuItem("Volver ahora (marcar entrada)", null, async (_, _) => await ReturnNowAsync());
+        var cancelBack = new ToolStripMenuItem("Cancelar el regreso programado", null, (_, _) => CancelReturn("bandeja"));
+        away.DropDownItems.Add(backNow);
+        away.DropDownItems.Add(cancelBack);
+        menu.Items.Add(away);
+        var outIn = new ToolStripMenuItem("Marcar salida en…");
+        foreach (var (label, m) in new[] { ("15 min", 15), ("30 min", 30), ("45 min", 45), ("1 hora", 60), ("1 h 30 min", 90), ("2 horas", 120), ("3 horas", 180) })
+            outIn.DropDownItems.Add(label, null, (_, _) => ScheduleCheckOut(m));
+        outIn.DropDownItems.Add(new ToolStripSeparator());
+        var cancelOut = new ToolStripMenuItem("Cancelar la salida programada", null, (_, _) => CancelScheduledCheckOut("bandeja"));
+        outIn.DropDownItems.Add(cancelOut);
+        menu.Items.Add(outIn);
         var pause = new ToolStripMenuItem("Pausar automatización");
         foreach (var m in new[] { 30, 60, 90, 120 })
             pause.DropDownItems.Add($"{m} min", null, (_, _) =>
@@ -720,33 +800,207 @@ sealed class AgentContext : ApplicationContext
         menu.Items.Add(new ToolStripMenuItem(_s.Config.DryRun ? "Modo: SOMBRA (no envía)" : "Modo: REAL") { Enabled = false });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Salir", null, (_, _) => Exit());
-        menu.Opening += (_, _) => header.Text = StatusLine();
+        menu.Opening += (_, _) =>
+        {
+            header.Text = StatusLine();
+            var scheduled = PauseState.Load(_s.Paths) is { CheckInAtEnd: true, Until: { } at } ? at : (DateTimeOffset?)null;
+            away.Text = scheduled is { } back ? $"Salir por… (vuelves a las {back.ToLocalTime():HH:mm})" : "Salir por…";
+            backNow.Enabled = cancelBack.Enabled = scheduled is not null;
+            var outAt = _s.State.Load().ScheduledCheckOutAt;
+            outIn.Text = outAt is { } o ? $"Marcar salida en… (programada {o.ToLocalTime():HH:mm})" : "Marcar salida en…";
+            cancelOut.Enabled = outAt is not null;
+        };
         _tray.ContextMenuStrip = menu;
     }
 
     /// <summary>Same path as `ponctuel in/out`: write-ahead queue, send, verify (plan §8).</summary>
-    async Task ManualAsync(EventType type, DateTimeOffset? at = null)
+    async Task<SubmitResult?> ManualAsync(EventType type, string reason = "manual (bandeja)", bool ask = true)
     {
         var now = _s.Clock.Now;
-        var when = at ?? now;
-        if (!_s.Calendar.IsWithinWindow(when) &&
+        var when = now;
+        if (ask && !_s.Calendar.IsWithinWindow(when) &&
             MessageBox.Show($"Estás fuera del horario laboral. ¿Registrar {type.Label()} igual?", "Ponctuel", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-            return;
-        var reason = at is null ? "manual (bandeja)" : $"manual (bandeja, hora {when.LocalDateTime:HH:mm})";
+            return null;
+        // A check-in made by hand ends a "Salir por…" early.
+        if (type == EventType.CheckIn && PauseState.Load(_s.Paths).CheckInAtEnd) ClearReturn();
+        if (type == EventType.CheckOut && reason != ScheduledCheckOutReason && _s.State.Load().ScheduledCheckOutAt is not null)
+            ClearScheduledCheckOut("marcaste salida antes");
         var r = await _s.Sender.SubmitAsync(type, when, "tray", reason, _stop.Token);
         // In shadow mode the simulation stays independent of real marks, so the comparison of plan §12 is meaningful.
         if (!_s.Config.DryRun && r.Outcome is SubmitOutcome.Sent or SubmitOutcome.AlreadyInState)
             lock (_engineGate) _engine.Reconcile(type == EventType.CheckIn, when, now);
         if (r.Outcome != SubmitOutcome.Sent) _notifier.Show("manual", $"{type.Label()}: {r.Outcome}", r.Message);
         UpdateTray();
+        return r;
     }
 
-    /// <summary>Like `ponctuel out --at HH:mm`: a mark with the real time, sent through the manual endpoint.</summary>
-    async Task ManualAtAsync(EventType type)
+    // ---- "Marcar salida en X tiempo": a real checkout at a fixed time, witnesses ignored ----
+
+    const string ScheduledCheckOutReason = "salida programada";
+    bool _checkOutWarned;
+
+    void ScheduleCheckOut(int minutes)
     {
-        using var dialog = new TimeDialog(type, _s.Clock.Now);
-        if (dialog.ShowDialog() != DialogResult.OK) return;
-        await ManualAsync(type, dialog.Value);
+        var now = _s.Clock.Now;
+        var at = now.AddMinutes(minutes);
+        var inside = LastRealMark(now) is { } last ? last.Type == EventType.CheckIn : _engine.State.CheckedIn;
+        if (!inside)
+        {
+            MessageBox.Show("Ya figuras fuera: no hay salida que programar.", "Ponctuel", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (!_s.Calendar.IsWithinWindow(at))
+        {
+            MessageBox.Show($"Las {at.ToLocalTime():HH:mm} quedan fuera del horario laboral: la jornada se cierra sola a las {_s.Config.WorkEnd}.",
+                "Ponctuel", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        _s.State.Update(st => st.ScheduledCheckOutAt = at);
+        _checkOutWarned = false;
+        _s.Log.Write("CHECKOUT_SCHEDULED", $"salida programada a las {at.ToLocalTime():HH:mm} (en {minutes} min, sin importar los testigos)");
+        _notifier.Show("checkout-at", $"🕔 Tu salida se marca a las {at.ToLocalTime():HH:mm}",
+            "Se marca aunque sigas en una reunión o usando el equipo.", persistent: false, silent: true,
+            new ToastButton("Cancelar", "ponctuel://checkout-cancel"), new ToastButton("Marcar ya", "ponctuel://checkout"));
+        UpdateTray();
+        _today?.Push();
+    }
+
+    async Task ScheduledCheckOutTickAsync(DateTimeOffset now)
+    {
+        if (_s.State.Load().ScheduledCheckOutAt is not { } at) return;
+        if (now < at)
+        {
+            if (!_checkOutWarned && at - now <= TimeSpan.FromMinutes(5))
+            {
+                _checkOutWarned = true;
+                _notifier.Show("checkout-at", $"🕔 Marco tu salida a las {at.ToLocalTime():HH:mm}", "En menos de 5 minutos.", persistent: false, silent: false,
+                    new ToastButton("Cancelar", "ponctuel://checkout-cancel"), new ToastButton("Marcar ya", "ponctuel://checkout"));
+            }
+            return;
+        }
+        ClearScheduledCheckOut(null);
+        if (LastRealMark(now) is { Type: EventType.CheckOut } done)
+        {
+            _s.Log.Write("CHECKOUT_SCHEDULED_SKIP", $"ya figurabas fuera desde las {done.At.ToLocalTime():HH:mm}");
+            return;
+        }
+        var late = now - at;
+        _s.Log.Write("CHECKOUT_SCHEDULED_RUN", $"salida programada de las {at.ToLocalTime():HH:mm}{(late > TimeSpan.FromMinutes(2) ? $" (se envía {Spanish.Duration(late)} tarde: el equipo no estaba activo)" : "")}");
+        var r = await ManualAsync(EventType.CheckOut, ScheduledCheckOutReason, ask: false);
+        if (r?.Outcome is SubmitOutcome.Sent or SubmitOutcome.Queued or SubmitOutcome.AlreadyInState)
+        {
+            // You said you were leaving: activity on this machine afterwards must not check you back in today.
+            var end = _s.Calendar.WorkEndOf(now);
+            if (!PauseState.Load(_s.Paths).Active(now) && end > now)
+            {
+                new PauseState { Until = end, Since = now, Reason = ScheduledCheckOutReason }.Save(_s.Paths);
+                _s.Log.Write("PAUSE", $"automatización en pausa hasta las {end.ToLocalTime():HH:mm} tras la salida programada (Reanudar para cancelar)");
+            }
+        }
+        if (late > TimeSpan.FromMinutes(10))
+            _notifier.Show("checkout-late", "⚠️ Tu salida programada se marcó tarde",
+                $"Estaba programada para las {at.ToLocalTime():HH:mm}, pero el equipo no estaba activo: quedó a las {now.ToLocalTime():HH:mm}. Pide la corrección si hace falta.",
+                persistent: true, silent: false, new ToastButton("Ver hoy", "ponctuel://status"));
+    }
+
+    void CancelScheduledCheckOut(string from)
+    {
+        if (_s.State.Load().ScheduledCheckOutAt is null) return;
+        ClearScheduledCheckOut($"cancelada ({from})");
+        UpdateTray();
+    }
+
+    void ClearScheduledCheckOut(string? why)
+    {
+        _s.State.Update(st => st.ScheduledCheckOutAt = null);
+        _notifier.Remove("checkout-at");
+        if (why is not null) _s.Log.Write("CHECKOUT_SCHEDULED_CANCEL", why);
+        _ui.Post(_ => _today?.Push(), null);
+    }
+
+    // ---- "Salir por X tiempo": checkout now, automatic check-in when the time is up ----
+
+    /// <summary>Beyond this delay (e.g. the laptop slept through the return) the check-in is not sent: it would invent time.</summary>
+    static readonly TimeSpan ReturnTolerance = TimeSpan.FromMinutes(30);
+
+    async Task LeaveForAsync(int minutes)
+    {
+        var now = _s.Clock.Now;
+        var back = now.AddMinutes(minutes);
+        var inside = LastRealMark(now) is { } last ? last.Type == EventType.CheckIn : _engine.State.CheckedIn;
+        if (!_s.Calendar.IsWithinWindow(back))
+        {
+            MessageBox.Show($"El regreso ({back.ToLocalTime():HH:mm}) queda fuera del horario laboral. Para irte por el resto del día usa \"Marcar salida ahora\".",
+                "Ponctuel", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+        if (inside)
+        {
+            var r = await ManualAsync(EventType.CheckOut, $"salir por {Spanish.Duration(TimeSpan.FromMinutes(minutes))}");
+            if (r is null || r.Outcome is not (SubmitOutcome.Sent or SubmitOutcome.AlreadyInState or SubmitOutcome.Queued)) return;
+        }
+        else if (MessageBox.Show($"Ya figuras fuera. ¿Marco tu entrada automáticamente a las {back.ToLocalTime():HH:mm}?", "Ponctuel",
+                     MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+
+        // The pause keeps the automation from checking in earlier because of activity on this machine.
+        new PauseState { Until = back, Since = now, CheckInAtEnd = true, Reason = $"salir por {Spanish.Duration(TimeSpan.FromMinutes(minutes))}" }.Save(_s.Paths);
+        _s.Log.Write("AWAY", $"salida por {minutes} min: entrada automática a las {back.ToLocalTime():HH:mm}");
+        _notifier.Show("away", $"🚶 Vuelves a marcar entrada a las {back.ToLocalTime():HH:mm}",
+            $"Salida registrada. La entrada se marca sola en {Spanish.Duration(TimeSpan.FromMinutes(minutes))}.",
+            persistent: true, silent: true,
+            new ToastButton("Volver ahora", "ponctuel://return-now"), new ToastButton("Cancelar regreso", "ponctuel://return-cancel"));
+        UpdateTray();
+        _today?.Push();
+    }
+
+    async Task ScheduledReturnTickAsync(DateTimeOffset now)
+    {
+        var pause = PauseState.Load(_s.Paths);
+        if (!pause.CheckInAtEnd || pause.Until is not { } back) return;
+
+        // Checked in elsewhere meanwhile (portal, CLI): nothing left to do.
+        if (LastRealMark(now) is { Type: EventType.CheckIn } m && pause.Since is { } since && m.At > since)
+        {
+            _s.Log.Write("AWAY_END", $"ya marcaste entrada a las {m.At.ToLocalTime():HH:mm}: se cancela la entrada programada");
+            ClearReturn();
+            return;
+        }
+        if (now < back) return;
+
+        ClearReturn();
+        if (now - back > ReturnTolerance || !_s.Calendar.IsWithinWindow(now))
+        {
+            _s.Log.Write("AWAY_SKIPPED", $"la entrada programada de las {back.ToLocalTime():HH:mm} no se marcó (son las {now.ToLocalTime():HH:mm})");
+            _notifier.Show("away-missed", "⚠️ No marqué tu regreso",
+                $"Estaba programado para las {back.ToLocalTime():HH:mm}, pero el equipo no estaba activo a esa hora. Marca la entrada cuando vuelvas.",
+                persistent: true, silent: false, new ToastButton("Marcar entrada", "ponctuel://checkin"), new ToastButton("Ver hoy", "ponctuel://status"));
+            return;
+        }
+        _s.Log.Write("AWAY_RETURN", $"entrada programada de las {back.ToLocalTime():HH:mm}");
+        await ManualAsync(EventType.CheckIn, "regreso programado", ask: false);
+    }
+
+    async Task ReturnNowAsync()
+    {
+        if (!PauseState.Load(_s.Paths).CheckInAtEnd) return;
+        _s.Log.Write("AWAY_RETURN", "volviste antes: entrada ahora");
+        await ManualAsync(EventType.CheckIn, "regreso anticipado");
+    }
+
+    void CancelReturn(string from)
+    {
+        if (!PauseState.Load(_s.Paths).CheckInAtEnd) return;
+        ClearReturn();
+        _s.Log.Write("AWAY_CANCEL", $"regreso programado cancelado ({from}): sigues fuera");
+        UpdateTray();
+    }
+
+    void ClearReturn()
+    {
+        new PauseState().Save(_s.Paths);
+        _notifier.Remove("away");
+        _ui.Post(_ => _today?.Push(), null);
     }
 
     string StatusLine()
@@ -784,24 +1038,51 @@ sealed class AgentContext : ApplicationContext
     {
         _serverWeekAt = now;
         if (AuthState.Load(_s.Paths).Status != AuthStatus.Ok) return;
-        var marks = await _s.ServerMarksAsync(DateOnly.FromDateTime(now.LocalDateTime), _stop.Token);
-        if (marks is not null) _serverWeek = marks;
+        try
+        {
+            var userId = await _s.Sender.EnsureUserIdAsync(_stop.Token);
+            var events = await _s.Api.GetWeekEventsAsync(DateOnly.FromDateTime(now.LocalDateTime), userId, _stop.Token);
+            _serverWeek = events.Select(e => new Mark(e.Type, e.At)).ToList();
+            _ui.Post(_ => _today?.Push(), null);
+        }
+        catch (Exception ex) when (ex is ApiException or AuthException)
+        {
+            // Must reach the recovery ladder: swallowing this left a dead session unnoticed for days (2026-11-04).
+            HandleFailure(ex, "lectura de marcas");
+        }
     }
 
-    /// <summary>Once a day, when today's real hours reach the daily target (8 h).</summary>
+    bool _targetToastShown;
+
+    /// <summary>
+    /// When today's real hours reach the daily target (8 h) while checked in: a notification that stays on screen until the
+    /// checkout (removed as soon as the real state is "out"). Shown again if the agent restarts while still in.
+    /// </summary>
     void NotifyDailyTarget(DateTimeOffset now)
     {
         if (!_s.Config.NotifyDailyTarget || _serverWeek is null) return;
         var today = DateOnly.FromDateTime(now.LocalDateTime);
         var day = Timesheet.Build(today, _serverWeek, now);
         var target = TimeSpan.FromHours(_s.Config.DailyTargetHours);
-        if (day.Worked < target || _s.State.Load().DailyTargetNotifiedDay == today) return;
-        _s.State.Update(st => st.DailyTargetNotifiedDay = today);
-        _s.Log.Write("DAILY_TARGET", $"{Spanish.Duration(day.Worked)} trabajadas hoy (objetivo {target.TotalHours:0}h)");
+        var inside = LastRealMark(now)?.Type == EventType.CheckIn;
+        if (day.Worked < target || !inside)
+        {
+            if (_targetToastShown) _notifier.Remove("target");
+            _targetToastShown = false;
+            return;
+        }
+        if (_targetToastShown) return;
+        _targetToastShown = true;
+        if (_s.State.Load().DailyTargetNotifiedDay != today)
+        {
+            _s.State.Update(st => st.DailyTargetNotifiedDay = today);
+            _s.Log.Write("DAILY_TARGET", $"{Spanish.Duration(day.Worked)} trabajadas hoy (objetivo {target.TotalHours:0}h)");
+        }
         var reachedAt = now - (day.Worked - target);
         _notifier.Show("target", $"🎯 Cumpliste las {target.TotalHours:0} horas de hoy",
-            $"Llegaste a las {target.TotalHours:0}h a las {reachedAt.ToLocalTime():HH:mm} (entrada {day.FirstIn!.Value.ToLocalTime():HH:mm}).",
-            persistent: false, silent: false, new ToastButton("Ver hoy", "ponctuel://status"));
+            $"Llegaste a las {target.TotalHours:0}h a las {reachedAt.ToLocalTime():HH:mm} (entrada {day.FirstIn!.Value.ToLocalTime():HH:mm}). Este aviso se queda hasta que marques tu salida.",
+            persistent: true, silent: false,
+            new ToastButton("Marcar salida", "ponctuel://checkout"), new ToastButton("Ver hoy", "ponctuel://status"));
     }
 
     /// <summary>
@@ -842,6 +1123,10 @@ sealed class AgentContext : ApplicationContext
                 .Aggregate(TimeSpan.Zero, (t, d) => t + Timesheet.Build(d, _serverWeek, now).Worked);
             lines.Add($"Semana {Spanish.Duration(week)} de {_s.Config.WeeklyTargetHours:0}h");
         }
+        var teams = _teams.Day(today, now, _s.Config.Witnesses.TeamsCompanyAccount, _s.Config.Witnesses.TeamsCountMeetings);
+        if (teams.Spans.Count > 0)
+            lines.Add($"Teams válido {Spanish.Duration(teams.Valid)}" +
+                (teams.Meetings > TimeSpan.Zero ? $" · reuniones {Spanish.Duration(teams.Meetings)}" : ""));
         if (_s.Config.DryRun) lines.Add("Modo sombra");
         return string.Join("\n", lines);
     }
@@ -862,16 +1147,135 @@ sealed class AgentContext : ApplicationContext
         catch { }
     }
 
+    TodayWindow? _today;
+
     void ShowToday()
     {
-        var day = DateOnly.FromDateTime(_s.Clock.Now.LocalDateTime);
-        _ = Task.Run(async () =>
+        if (_today is { IsDisposed: false })
         {
-            var server = _s.Config.DryRun ? null : await _s.ServerMarksAsync(day, _stop.Token);
-            var text = _s.Reports.Today(day, _s.Reports.LocalMarks(_s.Config.DryRun), server, _s.Config.DryRun);
-            text = $"  {StatusLine()}\n" + text;
-            _ui.Post(_ => new TextWindow("Ponctuel — Hoy", text).Show(), null);
-        });
+            if (_today.WindowState == FormWindowState.Minimized) _today.WindowState = FormWindowState.Normal;
+            _today.Activate();
+            _today.Push();
+            return;
+        }
+        if (_serverWeek is null) _ = RefreshTrayFromServerAsync();
+        _today = new TodayWindow(Path.Combine(_s.Paths.Root, "webview-ui"), TodayData, TodayActionAsync);
+        _today.FormClosed += (_, _) => _today = null;
+        _today.Show();
+        _today.Activate();
+    }
+
+    async Task TodayActionAsync(string action)
+    {
+        switch (action)
+        {
+            case "checkin": await ManualAsync(EventType.CheckIn); break;
+            case "checkout": await ManualAsync(EventType.CheckOut); break;
+            case "refresh": await RefreshServerWeekAsync(_s.Clock.Now); UpdateTray(); break;
+            case "log": OpenLog(); break;
+            case "login": await OpenLoginAsync(silent: false); break;
+            case "resume": new PauseState().Save(_s.Paths); _s.Log.Write("RESUME", "vista de hoy"); UpdateTray(); break;
+            case "return-now": await ReturnNowAsync(); break;
+            case "checkout-cancel": CancelScheduledCheckOut("vista de hoy"); break;
+            case "teams-meetings:on" or "teams-meetings:off":
+                _s.Config.Witnesses.TeamsCountMeetings = action.EndsWith(":on");
+                _s.Config.Save(_s.Paths);
+                _s.Log.Write("SETTINGS", $"reuniones de Teams {(_s.Config.Witnesses.TeamsCountMeetings ? "suman" : "no suman")} a las horas válidas (vista de hoy)");
+                UpdateTray();
+                break;
+        }
+    }
+
+    /// <summary>Everything the "Hoy" page shows, from the real marks of the server (also in shadow mode).</summary>
+    object TodayData()
+    {
+        var now = _s.Clock.Now;
+        var today = DateOnly.FromDateTime(now.LocalDateTime);
+        static double Min(DateTimeOffset t) => t.LocalDateTime.TimeOfDay.TotalMinutes;
+        var marks = _serverWeek ?? [];
+        var day = Timesheet.Build(today, marks, now);
+        var target = TimeSpan.FromHours(_s.Config.DailyTargetHours);
+        var last = LastRealMark(now);
+        var inside = last?.Type == EventType.CheckIn;
+        var left = target - day.Worked;
+        var todayMarks = marks.Where(m => DateOnly.FromDateTime(m.At.LocalDateTime) == today && m.At <= now).OrderBy(m => m.At).ToList();
+
+        var alerts = new List<object>();
+        var auth = AuthState.Load(_s.Paths);
+        if (auth.BreakerOpen(now)) alerts.Add(new { kind = "bad", text = $"Pausa anti-bloqueo de la cuenta hasta las {auth.BreakerUntil!.Value.ToLocalTime():HH:mm}." });
+        else if (auth.Status == AuthStatus.LoginRequired) alerts.Add(new { kind = "bad", text = "Hace falta iniciar sesión: tus marcas no se pueden enviar ni leer.", action = "login", actionLabel = "Iniciar sesión" });
+        var pending = _s.Queue.Pending().Count;
+        if (pending > 0) alerts.Add(new { kind = "warn", text = $"{pending} marca(s) esperando para enviarse." });
+        var pause = PauseState.Load(_s.Paths);
+        if (_s.State.Load().ScheduledCheckOutAt is { } outAt)
+            alerts.Add(new { kind = "info", text = $"Tu salida se marca sola a las {outAt.ToLocalTime():HH:mm}, aunque sigas en una reunión.", action = "checkout-cancel", actionLabel = "Cancelar" });
+        if (pause is { CheckInAtEnd: true, Until: { } back })
+            alerts.Add(new { kind = "info", text = $"Saliste ({pause.Reason}). Tu entrada se marca sola a las {back.ToLocalTime():HH:mm}.", action = "return-now", actionLabel = "Volver ahora" });
+        else if (pause.Active(now)) alerts.Add(new { kind = "warn", text = $"Automatización en pausa hasta las {pause.Until!.Value.ToLocalTime():HH:mm}.", action = "resume", actionLabel = "Reanudar" });
+        foreach (var w in day.Warnings) alerts.Add(new { kind = "warn", text = w });
+
+        var monday = Timesheet.Monday(today);
+        var weekDays = Enumerable.Range(0, 7).Select(i => monday.AddDays(i)).Select(d => new
+        {
+            day = d,
+            minutes = Timesheet.Build(d, marks, now).Worked.TotalMinutes,
+            teams = _teams.Day(d, now, _s.Config.Witnesses.TeamsCompanyAccount, _s.Config.Witnesses.TeamsCountMeetings) is { Spans.Count: > 0 } t ? t.Valid.TotalMinutes : (double?)null,
+        }).Where(x => x.day.DayOfWeek is not (DayOfWeek.Saturday or DayOfWeek.Sunday) || x.minutes > 0 || x.day == today).ToList();
+
+        string? stateText = last is null ? "Sin marcas" : $"{(inside ? "Dentro" : "Fuera")} desde {(DateOnly.FromDateTime(last.At.LocalDateTime) == today ? "" : Spanish.Short(last.At.LocalDateTime.DayOfWeek).ToLowerInvariant() + " ")}{last.At.ToLocalTime():HH:mm}";
+        var open = day.Intervals.LastOrDefault(i => i.Provisional);
+        var account = _s.Config.Witnesses.TeamsCompanyAccount;
+        var teamsDay = _teams.Day(today, now, account, _s.Config.Witnesses.TeamsCountMeetings);
+        var midnight = today.ToDateTime(TimeOnly.MinValue);
+        double DayMin(DateTimeOffset t) => (t.LocalDateTime - midnight).TotalMinutes;
+        var teams = teamsDay.Spans.Count == 0 ? null : new
+        {
+            valid = teamsDay.Valid.TotalMinutes,
+            meetings = teamsDay.Meetings.TotalMinutes,
+            countMeetings = teamsDay.CountMeetings,
+            backed = teamsDay.ValidWithin(day.Intervals.Select(i => (i.Start, i.End))).TotalMinutes,
+            totals = new[] { TeamsCategory.Available, TeamsCategory.Busy, TeamsCategory.Away, TeamsCategory.Offline }
+                .Select(c => new { cat = c.ToString().ToLowerInvariant(), label = TeamsPresenceLog.Label(c), minutes = teamsDay.Of(c).TotalMinutes, valid = teamsDay.IsValid(c) }),
+            spans = teamsDay.Spans.Select(s => new { start = DayMin(s.Start), end = DayMin(s.End), cat = s.Category.ToString().ToLowerInvariant(), label = TeamsPresenceLog.Label(s.Category) }),
+            accounts = _teams.CurrentAccounts(now).Select(a => $"{a.Slot}: {TeamsPresenceLog.Label(TeamsPresenceLog.Categorize(a.Availability))}"),
+            account = account == 0 ? "todas las cuentas combinadas" : $"cuenta {account}",
+        };
+
+        return new
+        {
+            loaded = _serverWeek is not null,
+            date = Spanish.LongDate(today),
+            shadow = _s.Config.DryRun,
+            inside,
+            stateText,
+            workday = _s.Calendar.IsWorkDay(today),
+            nowMin = Min(now),
+            worked = day.Worked.TotalMinutes,
+            target = target.TotalMinutes,
+            left = left.TotalMinutes,
+            extra = -left.TotalMinutes,
+            leaveAt = inside && left > TimeSpan.Zero ? $"{now.Add(left).ToLocalTime():HH:mm}" : null,
+            goalAt = inside && left > TimeSpan.Zero ? Min(now.Add(left)) : (double?)null,
+            reachedAt = left <= TimeSpan.Zero ? $"{(day.Provisional ? now : day.LastOut!.Value).Add(left).ToLocalTime():HH:mm}" : null,
+            pauses = day.Pauses.TotalMinutes,
+            firstIn = day.FirstIn is { } f ? $"{f.ToLocalTime():HH:mm}" : null,
+            openSpan = open is null ? 0 : (open.End - open.Start).TotalMinutes,
+            intervals = day.Intervals.Select(i => new { start = Min(i.Start), end = Min(i.End), open = i.Provisional }),
+            marks = todayMarks.Select((m, i) => new
+            {
+                type = m.Type == EventType.CheckIn ? "in" : "out",
+                time = $"{m.At.ToLocalTime():HH:mm}",
+                min = Min(m.At),
+                span = m.Type == EventType.CheckOut && i > 0 && todayMarks[i - 1].Type == EventType.CheckIn ? (m.At - todayMarks[i - 1].At).TotalMinutes : 0,
+            }),
+            week = weekDays.Select(x => new { label = Spanish.Short(x.day.DayOfWeek), x.minutes, x.teams, today = x.day == today, workday = _s.Calendar.IsWorkDay(x.day) }),
+            weekTotal = weekDays.Sum(x => x.minutes),
+            weekTeams = weekDays.Any(x => x.teams is not null) ? weekDays.Sum(x => x.teams ?? 0) : (double?)null,
+            weekTarget = _s.Config.WeeklyTargetHours * 60,
+            shadowWorked = _s.Config.DryRun ? Timesheet.Build(today, _s.Reports.LocalMarks(shadow: true), now).Worked.TotalMinutes : (double?)null,
+            teams,
+            alerts,
+        };
     }
 
     SettingsWindow? _settings;
