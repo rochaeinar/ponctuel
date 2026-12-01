@@ -17,6 +17,11 @@ if (Test-Path (Join-Path $bin 'ponctuel-agent.exe')) { & (Join-Path $bin 'ponctu
 $path = [Environment]::GetEnvironmentVariable('Path', 'User')
 [Environment]::SetEnvironmentVariable('Path', (($path -split ';' | Where-Object { $_ -and $_ -ne $bin }) -join ';'), 'User')
 
+# Left by PonctuelSetup.exe: Start menu shortcut and the "Aplicaciones instaladas" entry.
+Remove-Item (Join-Path ([Environment]::GetFolderPath('Programs')) 'Ponctuel.lnk') -ErrorAction SilentlyContinue
+Remove-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Ponctuel' -Recurse -ErrorAction SilentlyContinue
+
 if (Test-Path $bin) { Remove-Item $bin -Recurse -Force }
 if ($RemoveData -and (Test-Path $data)) { Remove-Item $data -Recurse -Force }
 Write-Host ('Desinstalado.' + $(if ($RemoveData) { ' Datos borrados.' } else { " Datos conservados en $data." })) -ForegroundColor Green
+Start-Sleep -Seconds 3 # launched from "Aplicaciones instaladas": leave the result readable

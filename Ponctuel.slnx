@@ -4,6 +4,7 @@
     <Project Path="src/Ponctuel.Cli/Ponctuel.Cli.csproj" />
     <Project Path="src/Ponctuel.Core/Ponctuel.Core.csproj" />
     <Project Path="src/Ponctuel.Fake/Ponctuel.Fake.csproj" />
+    <Project Path="src/Ponctuel.Setup/Ponctuel.Setup.csproj" />
     <Project Path="src/Ponctuel.Watchdog/Ponctuel.Watchdog.csproj" />
   </Folder>
   <Folder Name="/tests/">

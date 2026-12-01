@@ -171,6 +171,7 @@ sealed class AgentContext : ApplicationContext
         await NightlyAuditAsync(now);
         if (now - _serverWeekAt >= TimeSpan.FromMinutes(1)) await RefreshServerWeekAsync(now);
         NotifyDailyTarget(now);
+        NotifyMissingCheckIn(now, idle);
         await Task.Run(() => _teams.Poll(now)); // the first call reads every Teams log (a few MB)
         await ScheduledReturnTickAsync(now);
         await ScheduledCheckOutTickAsync(now);
@@ -591,7 +592,7 @@ sealed class AgentContext : ApplicationContext
                             SessionSwitchReason.ConsoleConnect => "conexión en la consola",
                             SessionSwitchReason.SessionLogon => "inicio de sesión de Windows",
                             _ => "desbloqueo de sesión",
-                        });
+                        }, PauseState.Load(_s.Paths).Active(now));
                         break;
                     default:
                         return;
@@ -712,6 +713,13 @@ sealed class AgentContext : ApplicationContext
             case "checkin":
                 await ManualAsync(EventType.CheckIn);
                 break;
+            case "not-working":
+                _missingDismissed = true;
+                _notifier.Remove("missing-in");
+                _missingShownAt = null;
+                _s.Log.Write("MISSING_CHECKIN", "no estoy trabajando: aviso silenciado hasta que dejes el equipo");
+                UpdateTray();
+                break;
             case "return-now":
                 await ReturnNowAsync();
                 break;
@@ -747,6 +755,25 @@ sealed class AgentContext : ApplicationContext
         _lastReconcile = DateTimeOffset.MinValue;
         _pokeRequested = true;
         BuildMenu();
+    }
+
+    /// <summary>Shadow ⇄ real from the tray or the Hoy view (same effect as "ponctuel mode"). Real asks for confirmation.</summary>
+    void SetMode(bool real, string from)
+    {
+        if (real == !_s.Config.DryRun) return;
+        if (real && MessageBox.Show(
+                "¿Activar el marcado REAL?\n\nDesde ahora el agente marca tu entrada y tu salida en Ponctuel según tu actividad. " +
+                "Puedes volver al modo sombra cuando quieras desde el ícono de la bandeja o la vista Hoy.",
+                "Ponctuel: modo real", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+        _s.Config.DryRun = !real;
+        _s.Config.Save(_s.Paths);
+        _s.Log.Write("MODE", $"{(real ? "REAL" : "sombra")} (desde {from})");
+        Reload(); // a real-mode reconcile with the server follows on the next tick
+        UpdateTray();
+        _notifier.Show("mode", real ? "✅ Modo real activado" : "Modo sombra activado",
+            real ? "El agente marca de verdad desde ahora." : "El agente decide y avisa, pero no envía nada.");
+        _ui.Post(_ => _today?.Push(), null);
     }
 
     static void CopyState(EngineState from, EngineState to)
@@ -797,7 +824,10 @@ sealed class AgentContext : ApplicationContext
         menu.Items.Add("Iniciar sesión…", null, async (_, _) => await OpenLoginAsync(silent: false));
         menu.Items.Add("Configuración…", null, (_, _) => OpenSettings());
         menu.Items.Add("Abrir log de hoy", null, (_, _) => OpenLog());
-        menu.Items.Add(new ToolStripMenuItem(_s.Config.DryRun ? "Modo: SOMBRA (no envía)" : "Modo: REAL") { Enabled = false });
+        var mode = new ToolStripMenuItem(_s.Config.DryRun ? "Modo: SOMBRA (no envía)" : "Modo: REAL");
+        mode.DropDownItems.Add(new ToolStripMenuItem("Sombra: decide y avisa, no envía nada", null, (_, _) => SetMode(real: false, "bandeja")) { Checked = _s.Config.DryRun });
+        mode.DropDownItems.Add(new ToolStripMenuItem("Real: marca entrada y salida de verdad…", null, (_, _) => SetMode(real: true, "bandeja")) { Checked = !_s.Config.DryRun });
+        menu.Items.Add(mode);
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Salir", null, (_, _) => Exit());
         menu.Opening += (_, _) =>
@@ -827,8 +857,13 @@ sealed class AgentContext : ApplicationContext
             ClearScheduledCheckOut("marcaste salida antes");
         var r = await _s.Sender.SubmitAsync(type, when, "tray", reason, _stop.Token);
         // In shadow mode the simulation stays independent of real marks, so the comparison of plan §12 is meaningful.
-        if (!_s.Config.DryRun && r.Outcome is SubmitOutcome.Sent or SubmitOutcome.AlreadyInState)
-            lock (_engineGate) _engine.Reconcile(type == EventType.CheckIn, when, now);
+        if (r.Outcome is SubmitOutcome.Sent or SubmitOutcome.AlreadyInState or SubmitOutcome.Queued)
+            lock (_engineGate)
+            {
+                if (!_s.Config.DryRun && r.Outcome != SubmitOutcome.Queued) _engine.Reconcile(type == EventType.CheckIn, when, now);
+                _engine.ManualMark(type == EventType.CheckIn, now);
+            }
+        if (type == EventType.CheckIn) { _missingDismissed = false; NotifyMissingCheckIn(now, TimeSpan.Zero); }
         if (r.Outcome != SubmitOutcome.Sent) _notifier.Show("manual", $"{type.Label()}: {r.Outcome}", r.Message);
         UpdateTray();
         return r;
@@ -1052,6 +1087,47 @@ sealed class AgentContext : ApplicationContext
         }
     }
 
+    DateTimeOffset? _missingSince, _missingShownAt;
+    bool _missingDismissed;
+
+    /// <summary>
+    /// Working while the server says "out": the check-in was forgotten (shadow mode), did not go through, or you checked out
+    /// yourself and kept working (the agent then asks instead of checking you in: <see cref="EngineState.ManualCheckOutAt"/>).
+    /// A notification that stays on screen until the real state is "in", shown again every 30 min. It waits 3 min of
+    /// activity first (10 min after a checkout of yours, to let you wrap up). "No estoy trabajando" silences it until you
+    /// leave the machine for the idle threshold.
+    /// </summary>
+    void NotifyMissingCheckIn(DateTimeOffset now, TimeSpan idle)
+    {
+        var realIn = LastRealMark(now)?.Type == EventType.CheckIn;
+        var manualOut = _engine.State.ManualCheckOutAt is not null;
+        if (_missingDismissed && (realIn || idle >= _s.Config.IdleThreshold || (!manualOut && !_engine.State.CheckedIn)))
+            _missingDismissed = false;
+        var missing = _s.Config.NotifyMissingCheckIn && !_missingDismissed && _serverWeek is not null
+            && AuthState.Load(_s.Paths).Status == AuthStatus.Ok
+            && _s.Calendar.IsWithinWindow(now) && !PauseState.Load(_s.Paths).Active(now)
+            && (_engine.State.CheckedIn || manualOut) && idle < TimeSpan.FromMinutes(5) && !realIn;
+        if (!missing)
+        {
+            if (_missingShownAt is not null) { _notifier.Remove("missing-in"); UpdateTray(); }
+            _missingSince = _missingShownAt = null;
+            return;
+        }
+        _missingSince ??= now;
+        if (now - _missingSince < TimeSpan.FromMinutes(manualOut ? 10 : 3)) return;
+        if (_missingShownAt is { } shown && now - shown < TimeSpan.FromMinutes(30)) return;
+        if (_missingShownAt is null)
+            _s.Log.Write("MISSING_CHECKIN", $"trabajando desde {_missingSince.Value.ToLocalTime():HH:mm} sin entrada en el servidor");
+        _missingShownAt = now;
+        var last = LastRealMark(now);
+        _notifier.Show("missing-in", "⚠️ Estás trabajando sin entrada marcada",
+            (last is null ? "El servidor no tiene marcas esta semana." : $"El servidor dice: fuera desde {last.At.ToLocalTime():dd/MM HH:mm}.") +
+            " Marca la entrada ahora: no se puede registrar una hora pasada. Este aviso se queda hasta que la marques.",
+            persistent: true, silent: false,
+            new ToastButton("Marcar entrada", "ponctuel://checkin"), new ToastButton("No estoy trabajando", "ponctuel://not-working"));
+        UpdateTray();
+    }
+
     bool _targetToastShown;
 
     /// <summary>
@@ -1103,6 +1179,7 @@ sealed class AgentContext : ApplicationContext
         if (auth.BreakerOpen(now)) lines.Add($"🛑 Pausa anti-bloqueo hasta {auth.BreakerUntil!.Value.ToLocalTime():HH:mm}");
         else if (auth.Status == AuthStatus.LoginRequired) lines.Add("🔑 Falta iniciar sesión");
         else if (pending > 0) lines.Add($"⏳ {pending} marca(s) en cola");
+        else if (_missingShownAt is not null) lines.Add("⚠️ Trabajando sin entrada marcada");
         else if (pause.Active(now)) lines.Add($"⏸ Pausa hasta {pause.Until!.Value.ToLocalTime():HH:mm}");
         else if (last is not null) lines.Add($"{(last.Type == EventType.CheckIn ? "Dentro" : "Fuera")} desde {last.At.ToLocalTime():HH:mm}");
         else lines.Add("Ponctuel");
@@ -1177,6 +1254,9 @@ sealed class AgentContext : ApplicationContext
             case "resume": new PauseState().Save(_s.Paths); _s.Log.Write("RESUME", "vista de hoy"); UpdateTray(); break;
             case "return-now": await ReturnNowAsync(); break;
             case "checkout-cancel": CancelScheduledCheckOut("vista de hoy"); break;
+            case "mode:real" or "mode:shadow":
+                SetMode(action == "mode:real", "vista de hoy");
+                break;
             case "teams-meetings:on" or "teams-meetings:off":
                 _s.Config.Witnesses.TeamsCountMeetings = action.EndsWith(":on");
                 _s.Config.Save(_s.Paths);

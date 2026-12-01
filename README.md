@@ -32,6 +32,14 @@ El script:
 
 No requiere permisos de administrador. Para desinstalar: `scripts\uninstall.ps1 [-RemoveData]`.
 
+### Instalador .exe
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\package.ps1 [-SkipTests] [-NoBuild]
+```
+
+Genera `OneDrive - Jalasoft\Installers\Ponctuel\PonctuelSetup.exe` (otra carpeta con `-Destination`) (~63 MB, `src/Ponctuel.Setup`): un solo archivo que trae la app comprimida y hace los pasos 2–5 de arriba, más un acceso directo en el menú Inicio y la entrada en *Aplicaciones instaladas* (que desinstala con `uninstall.ps1`). Es por usuario, no pide administrador y en una actualización conserva los datos. `--quiet` lo corre sin esperar una tecla al final.
+
 **El agente arranca en modo sombra** (`DryRun=true`): decide, notifica y registra en `shadow.jsonl`, pero no envía nada.
 
 ## Activación (plan §11.1)

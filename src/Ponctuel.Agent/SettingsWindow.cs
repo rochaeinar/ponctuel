@@ -34,6 +34,7 @@ sealed class SettingsWindow : Form
         ["Holidays"] = new(Schedule, "Feriados", "Días que se tratan como fin de semana: no se marca nada."),
         ["DailyTargetHours"] = new(Schedule, "Objetivo diario", "Horas de trabajo por día (resúmenes, ícono y aviso).", 1, 24, "horas"),
         ["WeeklyTargetHours"] = new(Schedule, "Objetivo semanal", "Horas de trabajo por semana.", 1, 168, "horas"),
+        ["NotifyMissingCheckIn"] = new(Schedule, "Avisar si trabajas sin entrada marcada", "Si estás usando el equipo y el servidor dice que estás fuera (olvidaste marcar, sobre todo en modo sombra, o marcaste salida y seguiste trabajando), aparece un aviso con el botón Marcar entrada que se queda hasta que la marques."),
         ["NotifyDailyTarget"] = new(Schedule, "Avisar al cumplir el objetivo diario", "Al llegar al objetivo aparece un aviso que se queda en pantalla hasta que marques tu salida."),
 
         // Detección

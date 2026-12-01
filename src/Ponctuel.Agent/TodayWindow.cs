@@ -403,6 +403,8 @@ function actions(d) {
       <button class="primary small" onclick="doMark()">Sí, marcar</button><button class="small" onclick="cancelMark()">No</button></div>
     <button class="ghost" onclick="post('refresh')">Actualizar</button>
     <button class="ghost" onclick="post('log')">Ver log</button>
+    ${d.shadow ? `<button class="ghost" onclick="post('mode:real')">Activar modo real</button>`
+               : `<button class="ghost" onclick="post('mode:shadow')">Pasar a modo sombra</button>`}
   </section>`;
 }
 function ask(type) { pending = type; $('#mark').style.display = 'none'; $('#confirm').classList.add('show'); }

@@ -25,17 +25,15 @@ Si hay un problema, la primera línea lo muestra en su lugar: `🔑 Falta inicia
 
 ## Paso 1: Instalar (una sola vez)
 
-Abre PowerShell en la carpeta del proyecto y pega:
+Haz doble clic en **PonctuelSetup.exe** (no pide permisos de administrador). Si no lo tienes, genéralo desde la carpeta del proyecto con `powershell -ExecutionPolicy Bypass -File scripts\package.ps1`. Queda en `OneDrive - Jalasoft\Installers\Ponctuel`.
 
-```
-powershell -ExecutionPolicy Bypass -File scripts\install.ps1
-```
+También se puede instalar directamente desde el código con `powershell -ExecutionPolicy Bypass -File scripts\install.ps1`.
 
 Eso copia el programa a tu equipo y hace que arranque solo cada vez que inicias sesión en Windows. Aparece el ícono en la bandeja.
 
 Al principio queda en **modo sombra**: observa tu actividad y te avisa "habría marcado entrada a las 08:47", pero **no envía nada a Ponctuel**. Mientras tanto sigues marcando en el portal como siempre.
 
-> Para actualizar a una versión nueva se corre el mismo comando. Tu sesión y tu historial se conservan.
+> Para actualizar a una versión nueva se corre el instalador nuevo (o el mismo comando). Para desinstalar: Configuración de Windows → Aplicaciones instaladas → Ponctuel. Tu sesión y tu historial se conservan.
 
 ## Paso 2: Iniciar sesión y revisar
 
@@ -112,6 +110,9 @@ Para volver al modo sombra: `ponctuel mode shadow`.
 | Aviso | Qué hacer |
 |---|---|
 | ⏳ *Vas a marcar salida por inactividad en 60 s* | Si sigues trabajando (por ejemplo leyendo), toca **Sigo aquí**. Si te vas, toca **Marcar ahora** o no hagas nada |
+| Cambiar entre modo sombra y real | Ícono de la bandeja → **Modo** → *Sombra* o *Real* (pide confirmación), o el botón **Activar modo real** / **Pasar a modo sombra** de la vista Hoy. También `ponctuel mode real` |
+| ⚠️ *Estás trabajando sin entrada marcada* | Aparece si usas el equipo y el servidor dice que estás fuera: olvidaste marcar (sobre todo en modo sombra) o marcaste salida tú mismo y seguiste trabajando 10 min. **Se queda en pantalla hasta que marques la entrada** y se repite cada 30 min; trae **Marcar entrada** y **No estoy trabajando** (lo silencia hasta que dejes el equipo 30 min). Se desactiva en Configuración → Horario |
+| Marcar salida tú mismo (bandeja, terminal o web) | El agente **no vuelve a marcar entrada solo** por usar el equipo: te avisa (fila de arriba). Vuelve a lo normal cuando dejas el equipo 30 min, marcas entrada o empieza otro día. Una reunión en Teams sí marca entrada |
 | 🎯 *Cumpliste las 8 horas de hoy* | Aparece cuando llegas a 8 h y **se queda en pantalla hasta que marques tu salida**; trae el botón **Marcar salida**. Se desactiva en Configuración → Horario |
 | 🎙️ *Salida pospuesta* | Nada: el programa detectó una reunión, el micrófono o Teams y no te saca |
 | 🔑 *Iniciá sesión en Ponctuel* | Toca **Iniciar sesión**. Tus marcas se guardan mientras tanto y no se pierden. Se repite cada 30 min hasta resolverlo |

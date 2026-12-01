@@ -27,6 +27,9 @@ public sealed class EngineState
     public DateTimeOffset? RemoteDisconnectAt { get; set; }
     /// <summary>Session locked (Win+L) since this time; cleared on unlock.</summary>
     public DateTimeOffset? LockedAt { get; set; }
+    /// <summary>You checked out yourself (tray, CLI, portal) at this time: activity on this machine no longer checks you in
+    /// (the agent asks instead) until you leave it for the idle threshold, check in, or the day ends (2026-11-30).</summary>
+    public DateTimeOffset? ManualCheckOutAt { get; set; }
 }
 
 /// <summary>
@@ -61,6 +64,7 @@ public sealed class DecisionEngine
         RollDay(now);
         var input = Max(lastInputAt, State.SyntheticInputAt);
         var idle = now - input;
+        if (State.ManualCheckOutAt is not null && idle >= Threshold) State.ManualCheckOutAt = null; // you left: back to normal
         // Locked screen: nobody is at this machine, so only a call (mic/cam, Teams in a meeting) still counts as presence.
         if (State.LockedAt is not null)
             votes = votes.Where(v => v.Witness == "miccam" || (v.Witness == "teams" && v.Strength >= Strength.Strong)).ToList();
@@ -171,7 +175,7 @@ public sealed class DecisionEngine
         if (idle <= ActiveWindow)
         {
             State.ActivityStart ??= input;
-            if (input - State.ActivityStart >= Debounce && DwellOk(now))
+            if (State.ManualCheckOutAt is null && input - State.ActivityStart >= Debounce && DwellOk(now))
             {
                 if (State.EventsToday >= _config.MaxEventsPerDay) return MaxEventsAlert(DateOnly.FromDateTime(now.LocalDateTime));
                 return new Decision(DecisionKind.CheckIn, now, "ACTIVITY_CHECKIN", $"input sostenido desde {State.ActivityStart:HH:mm:ss}");
@@ -225,8 +229,10 @@ public sealed class DecisionEngine
     /// <summary>
     /// Unlock / remote reconnect / console connect: a deliberate action at the keyboard, so it counts as presence
     /// right away (no need for sustained input, minimum dwell not applied). Cancels a pending remote-disconnect checkout.
+    /// A pause (e.g. the one after the scheduled checkout) blocks the check-in: on 2026-11-23 a reconnect at 22:15, after
+    /// the 21:27 scheduled checkout, would have reopened the day and the laptop slept with it open until 09:26.
     /// </summary>
-    public Decision OnSessionActive(DateTimeOffset now, string why)
+    public Decision OnSessionActive(DateTimeOffset now, string why, bool paused = false)
     {
         RollDay(now);
         State.RemoteDisconnectAt = null;
@@ -236,7 +242,7 @@ public sealed class DecisionEngine
             State.LastPresenceAt = now;
             return CancelGraceIfAny(why);
         }
-        if (!_calendar.IsWithinWindow(now)) return Decision.Nothing();
+        if (paused || State.ManualCheckOutAt is not null || !_calendar.IsWithinWindow(now)) return Decision.Nothing();
         if (State.EventsToday >= _config.MaxEventsPerDay) return MaxEventsAlert(DateOnly.FromDateTime(now.LocalDateTime));
         return new Decision(DecisionKind.CheckIn, now, "SESSION_CHECKIN", why);
     }
@@ -248,6 +254,7 @@ public sealed class DecisionEngine
     /// </summary>
     public Decision OnResumeFromGap(DateTimeOffset now, DateTimeOffset lastAlive)
     {
+        if (now - lastAlive >= Threshold) State.ManualCheckOutAt = null;
         if (!State.CheckedIn || !_calendar.IsWithinWindow(lastAlive)) return Decision.Nothing();
         var presence = State.LastPresenceAt is { } p && p < lastAlive ? p : lastAlive;
         if (now - presence < Threshold)
@@ -274,6 +281,10 @@ public sealed class DecisionEngine
         return new Decision(DecisionKind.CheckOut, now, "TOAST_CHECKOUT", "pedido desde la notificación");
     }
 
+    /// <summary>A mark made by hand (tray, CLI, toast). In shadow mode the simulation does not adopt it, but a checkout
+    /// still means "do not check me in because of activity": the agent asks instead.</summary>
+    public void ManualMark(bool checkIn, DateTimeOffset now) => State.ManualCheckOutAt = checkIn ? null : now;
+
     /// <summary>"Sigo aquí": counts as an input now.</summary>
     public void Stay(DateTimeOffset now)
     {
@@ -287,6 +298,7 @@ public sealed class DecisionEngine
         if (d.Kind is not (DecisionKind.CheckIn or DecisionKind.CheckOut)) return;
         RollDay(now);
         State.CheckedIn = d.Kind == DecisionKind.CheckIn;
+        if (State.CheckedIn) State.ManualCheckOutAt = null;
         State.LastTransitionAt = now;
         State.EventsToday++;
         State.ActivityStart = null;
@@ -299,7 +311,10 @@ public sealed class DecisionEngine
     /// <summary>Adopts the server's view (portal or CLI marks, start-up reconcile).</summary>
     public bool Reconcile(bool checkedIn, DateTimeOffset? at, DateTimeOffset now)
     {
+        if (checkedIn) State.ManualCheckOutAt = null;
         if (State.CheckedIn == checkedIn) return false;
+        // In → out not done by the agent: you checked out yourself (portal, CLI, tray).
+        if (State.CheckedIn && !checkedIn) State.ManualCheckOutAt = now;
         State.CheckedIn = checkedIn;
         State.LastTransitionAt = at ?? now;
         State.LastPresenceAt = checkedIn ? now : null;
@@ -338,6 +353,7 @@ public sealed class DecisionEngine
         if (State.EventsDay == day) return;
         State.EventsDay = day;
         State.EventsToday = 0;
+        if (State.ManualCheckOutAt is { } m && DateOnly.FromDateTime(m.LocalDateTime) != day) State.ManualCheckOutAt = null;
     }
 
     static DateTimeOffset Max(DateTimeOffset a, DateTimeOffset? b) => b is { } v && v > a ? v : a;

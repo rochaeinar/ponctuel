@@ -98,6 +98,9 @@ public sealed class PonctuelConfig
     public double WeeklyTargetHours { get; set; } = 40;
     /// <summary>Toast once a day when the real hours (server) reach DailyTargetHours.</summary>
     public bool NotifyDailyTarget { get; set; } = true;
+    /// <summary>Working on this machine while the server says "out" (forgot to check in; mostly shadow mode, 2026-11-30):
+    /// a notification that stays on screen until the check-in.</summary>
+    public bool NotifyMissingCheckIn { get; set; } = true;
 
 
 

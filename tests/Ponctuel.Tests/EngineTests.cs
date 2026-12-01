@@ -347,6 +347,41 @@ public class EngineTests
     }
 
     [Fact]
+    public void After_a_manual_checkout_activity_does_not_check_in_until_you_leave()
+    {
+        CheckedInAt(T.At(9, 0));
+        _engine.Reconcile(false, T.At(18, 0), T.At(18, 0)); // you checked out (portal / tray)
+        Assert.NotNull(_engine.State.ManualCheckOutAt);
+        for (var now = T.At(18, 0, 5); now <= T.At(18, 40); now = now.AddSeconds(5)) // you keep typing
+            Assert.NotEqual(DecisionKind.CheckIn, _engine.Tick(now, now, None, false).Kind);
+        Assert.Equal(DecisionKind.None, _engine.OnSessionActive(T.At(18, 41), "reconexión").Kind);
+
+        Assert.Equal(DecisionKind.None, _engine.Tick(T.At(19, 15), T.At(18, 41), None, false).Kind); // away 34 min
+        Assert.Null(_engine.State.ManualCheckOutAt);
+        Assert.Equal(DecisionKind.CheckIn, _engine.OnSessionActive(T.At(19, 16), "reconexión").Kind);
+    }
+
+    [Fact]
+    public void A_manual_check_in_or_a_new_day_clears_the_manual_checkout()
+    {
+        _engine.ManualMark(false, T.At(18, 0));
+        _engine.ManualMark(true, T.At(18, 5));
+        Assert.Null(_engine.State.ManualCheckOutAt);
+        _engine.ManualMark(false, T.At(18, 0));
+        _engine.Tick(T.At(9, 0, day: 10), T.At(9, 0, day: 10), None, false);
+        Assert.Null(_engine.State.ManualCheckOutAt);
+    }
+
+    [Fact]
+    public void A_reconnect_during_a_pause_does_not_check_in()
+    {
+        // Real case 2026-11-23: scheduled checkout 21:27 (pause until 23:00), reconnect at 22:15 to check something.
+        _engine.Applied(new Decision(DecisionKind.CheckOut, T.At(21, 27), "", ""), T.At(21, 27));
+        Assert.Equal(DecisionKind.None, _engine.OnSessionActive(T.At(22, 15), "reconexión", paused: true).Kind);
+        Assert.Equal(DecisionKind.CheckIn, _engine.OnSessionActive(T.At(22, 16), "reconexión").Kind);
+    }
+
+    [Fact]
     public void Remote_desktop_closed_with_the_day_done_checks_out_at_once()
     {
         // Real case 2026-11-18: closed at 20:45:07 with 8h done, the laptop suspended 9 s later.
