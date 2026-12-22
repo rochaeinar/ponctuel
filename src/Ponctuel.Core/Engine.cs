@@ -256,6 +256,11 @@ public sealed class DecisionEngine
     {
         if (now - lastAlive >= Threshold) State.ManualCheckOutAt = null;
         if (!State.CheckedIn || !_calendar.IsWithinWindow(lastAlive)) return Decision.Nothing();
+        // Checked in after the gap began (e.g. a remote reconnect checked in before the first tick noticed the clock
+        // jump): the gap was not spent checked in, so there is nothing to close. On 2026-12-22 a reconnect at 09:41:42
+        // checked in and the gap 22:13–09:41 checked out one second later. (LastPresenceAt cannot be used: a paused or
+        // vetoed tick sets it to the tick time, which is exactly lastAlive.)
+        if (State.LastTransitionAt is { } opened && opened > lastAlive) return Decision.Nothing();
         var presence = State.LastPresenceAt is { } p && p < lastAlive ? p : lastAlive;
         if (now - presence < Threshold)
             return Decision.Nothing("SLEEP_SHORT", $"suspensión corta ({lastAlive.LocalDateTime:HH:mm}–{now.LocalDateTime:HH:mm}): no se marca salida");

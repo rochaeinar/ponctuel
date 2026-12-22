@@ -326,6 +326,24 @@ public class EngineTests
     }
 
     [Fact]
+    public void Reconnect_check_in_before_the_gap_is_detected_is_not_undone_by_it()
+    {
+        // 2026-12-22: checkout at 20:47, laptop slept at 22:13, remote reconnect next morning checked in
+        // and the clock jump noticed one second later checked out again.
+        CheckedInAt(T.At(9, 0));
+        _engine.Applied(new Decision(DecisionKind.CheckOut, T.At(20, 47), "SCHEDULED", "salida programada"), T.At(20, 47));
+        var lastAlive = T.At(22, 13, 18);
+        var checkIn = _engine.OnSessionActive(T.At(9, 41, 42, day: 6), "reconexión de escritorio remoto");
+        Assert.Equal(DecisionKind.CheckIn, checkIn.Kind);
+        _engine.Applied(checkIn, T.At(9, 41, 42, day: 6));
+
+        var d = _engine.OnResumeFromGap(T.At(9, 41, 43, day: 6), lastAlive);
+
+        Assert.NotEqual(DecisionKind.CheckOut, d.Kind);
+        Assert.True(_engine.State.CheckedIn);
+    }
+
+    [Fact]
     public void Quick_remote_desktop_reconnect_is_not_a_departure()
     {
         CheckedInAt(T.At(9, 0));
