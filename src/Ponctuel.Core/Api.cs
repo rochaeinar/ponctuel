@@ -43,7 +43,7 @@ public sealed class ApiException(int status, string message, bool transient) : E
 /// history's userDateTime, so the "last event" is taken from the history and lastEvent is only a fallback.
 /// Authorization: "{token_type} {access_token}".
 /// </summary>
-public sealed class PonctuelApi
+public sealed partial class PonctuelApi
 {
     readonly HttpClient _http;
     readonly PonctuelConfig _config;
@@ -169,6 +169,9 @@ public sealed class PonctuelApi
                 throw new ApiException(status, message, transient: status is >= 500 or 408 or 429 || html && status == 403);
             }
             if (string.IsNullOrWhiteSpace(text)) return default;
+            // The portal answers unknown API routes with its web page (200 + HTML): the path does not exist.
+            if (text.TrimStart().StartsWith('<'))
+                throw new ApiException(status, $"HTTP {status} con una página HTML en lugar de JSON: la ruta {path.Split('?')[0]} no existe en el servidor", transient: false);
             using var doc = JsonDocument.Parse(text);
             var root = doc.RootElement;
             return (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("data", out var data) ? data : root).Clone();

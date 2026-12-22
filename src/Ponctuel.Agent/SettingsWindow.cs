@@ -19,11 +19,12 @@ sealed class SettingsWindow : Form
     const string Schedule = "Horario";
     const string Detection = "Detección";
     const string Witness = "Testigos";
+    const string TimesheetTab = "Timesheet";
     const string Session = "Sesión";
     const string Sending = "Envío y resiliencia";
     const string Connection = "Conexión (avanzado)";
     const string Other = "Otros";
-    static readonly string[] TabOrder = [Schedule, Detection, Witness, Session, Sending, Connection, Other];
+    static readonly string[] TabOrder = [Schedule, Detection, Witness, TimesheetTab, Session, Sending, Connection, Other];
 
     static readonly Dictionary<string, Meta> Known = new()
     {
@@ -66,6 +67,23 @@ sealed class SettingsWindow : Form
         ["Witnesses.ClaudeProjectsDirectory"] = new(Witness, "Carpeta de proyectos de Claude", "Vacío = %USERPROFILE%\\.claude\\projects."),
         ["Witnesses.ProcessScanSeconds"] = new(Witness, "Frecuencia de búsqueda de procesos", "Cada cuánto se buscan builds/tests corriendo.", 10, 3600, "s"),
         ["Witnesses.Processes"] = new(Witness, "Procesos que cuentan como trabajo", "Regla = nombre + patrón (regex sobre la línea de comando) + máximo en minutos. Fuerza: Weak, Medium o Strong."),
+
+        // Timesheet
+        ["Timesheet.Enabled"] = new(TimesheetTab, "Usar el timesheet", "Encendido: pestaña Timesheet en la vista Hoy, borrador con /daily-status al cumplir el objetivo y aviso para llenarlo al terminar la jornada. Apagado: no hay borradores ni avisos de timesheet. También se cambia desde la vista Hoy."),
+        ["Timesheet.MinimumMinutes"] = new(TimesheetTab, "Mínimo por día", "El borrador nunca suma menos que esto (ni menos que lo trabajado en Ponctuel).", 15, 1440, "min"),
+        ["Timesheet.RoundToMinutes"] = new(TimesheetTab, "Redondear lo trabajado a", "Lo trabajado se redondea hacia arriba a este múltiplo para el total del borrador.", 1, 60, "min"),
+        ["Timesheet.Projects"] = new(TimesheetTab, "Proyectos", "Lista de proyectos (id y nombre, como en el portal). Los que ya usaste en registros guardados también aparecen."),
+        ["Timesheet.DefaultProjectId"] = new(TimesheetTab, "Proyecto por defecto (id)", "Se usa en registros nuevos y cuando /daily-status nombra un proyecto desconocido."),
+        ["Timesheet.Categories"] = new(TimesheetTab, "Categorías", "Valores que acepta el portal (por ejemplo development, training, meeting)."),
+        ["Timesheet.DefaultCategory"] = new(TimesheetTab, "Categoría por defecto", "Para registros nuevos."),
+        ["Timesheet.SuggestCommand"] = new(TimesheetTab, "Comando para prellenar", "Claude Code (claude) en modo sin ventana."),
+        ["Timesheet.SuggestArguments"] = new(TimesheetTab, "Argumentos del comando", "{date} = el día, {categories} = las categorías del dropdown, {claudeProjects} = la carpeta de tus chats de Claude Code. Solo herramientas de lectura: no hay nadie para aprobar permisos."),
+        ["Timesheet.SuggestTimeoutSeconds"] = new(TimesheetTab, "Tiempo máximo para prellenar", "Pasado este tiempo se usa un borrador simple con las horas del día.", 30, 1800, "s"),
+        ["Timesheet.SuggestWorkingDirectory"] = new(TimesheetTab, "Carpeta de tus repositorios", "Donde corre /daily-status: un repositorio git o la carpeta que contiene tus repositorios. Vacío = tu carpeta de usuario."),
+        ["Timesheet.ListPath"] = new(Connection, "Timesheet: ruta para leer", "GET con tus registros (visto en el portal). Marcadores opcionales: {userId}, {from}, {to}."),
+        ["Timesheet.ProjectsPath"] = new(Connection, "Timesheet: ruta de proyectos", "GET con la lista del dropdown de proyectos (visto en el portal). Marcador: {userId}."),
+        ["Timesheet.CreatePath"] = new(Connection, "Timesheet: ruta para crear", "POST con el registro."),
+        ["Timesheet.ItemPath"] = new(Connection, "Timesheet: ruta de un registro", "PUT para editar y DELETE para eliminar. Marcador: {id}."),
 
         // Sesión
         ["RefreshAtLifetimePct"] = new(Session, "Renovar la sesión al", "Porcentaje de vida del token al que se renueva, antes de que venza.", 10, 95, "%"),
@@ -156,6 +174,11 @@ sealed class SettingsWindow : Form
             if (prop.PropertyType == typeof(WitnessSettings))
             {
                 AddProperties(value ?? new WitnessSettings(), key + ".", pages);
+                continue;
+            }
+            if (prop.PropertyType == typeof(TimesheetSettings))
+            {
+                AddProperties(value ?? new TimesheetSettings(), key + ".", pages);
                 continue;
             }
             var meta = Known.GetValueOrDefault(key) ?? new Meta(Other, key, "Parámetro sin descripción todavía.");
@@ -324,7 +347,7 @@ sealed class SettingsWindow : Form
             updated = JsonSerializer.Deserialize<PonctuelConfig>(JsonSerializer.Serialize(_s.Config, Json.Config), Json.Config)!;
             foreach (var (key, prop, read) in _bindings)
             {
-                object target = key.StartsWith("Witnesses.") ? updated.Witnesses : updated;
+                object target = key.StartsWith("Witnesses.") ? updated.Witnesses : key.StartsWith("Timesheet.") ? updated.Timesheet : updated;
                 prop.SetValue(target, read());
             }
             Validate(updated);

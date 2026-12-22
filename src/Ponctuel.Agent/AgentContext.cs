@@ -8,7 +8,7 @@ namespace Ponctuel.Agent;
 /// ponctuel-agent: resident in the interactive session (plan §3.2). Witnesses, state machine, marking, notifications,
 /// tray, login window. Every iteration is wrapped so no exception can kill the loop (plan §9 item 2).
 /// </summary>
-sealed class AgentContext : ApplicationContext
+sealed partial class AgentContext : ApplicationContext
 {
     PonctuelServices _s;
     DecisionEngine _engine;
@@ -171,6 +171,7 @@ sealed class AgentContext : ApplicationContext
         await NightlyAuditAsync(now);
         if (now - _serverWeekAt >= TimeSpan.FromMinutes(1)) await RefreshServerWeekAsync(now);
         NotifyDailyTarget(now);
+        PrepareTimesheet(now);
         NotifyMissingCheckIn(now, idle);
         await Task.Run(() => _teams.Poll(now)); // the first call reads every Teams log (a few MB)
         await ScheduledReturnTickAsync(now);
@@ -288,6 +289,7 @@ sealed class AgentContext : ApplicationContext
             var at = server?.At ?? _s.Clock.Now;
             _notifier.Show("event", $"{(p.Type == EventType.CheckIn ? "✅" : "🚪")} {p.Type.Label()} registrado — {at.ToLocalTime():HH:mm}",
                 "Confirmado por el servidor.");
+            if (p.Type == EventType.CheckOut) _ = AfterCheckoutAsync();
             UpdateTray();
         }, null);
     }
@@ -738,6 +740,12 @@ sealed class AgentContext : ApplicationContext
             case "reload":
                 Reload();
                 break;
+            case "timesheet":
+                OpenTimesheet();
+                break;
+            case "timesheet-later":
+                TimesheetLater();
+                break;
         }
         UpdateTray();
     }
@@ -1055,6 +1063,16 @@ sealed class AgentContext : ApplicationContext
         return core + mode;
     }
 
+    async Task AfterCheckoutAsync()
+    {
+        try
+        {
+            await RefreshServerWeekAsync(_s.Clock.Now);
+            await SuggestTimesheetAfterCheckoutAsync();
+        }
+        catch (Exception ex) { _s.Log.Error("TIMESHEET_AFTER_CHECKOUT", ex); }
+    }
+
     async Task RefreshTrayFromServerAsync()
     {
         try
@@ -1078,6 +1096,7 @@ sealed class AgentContext : ApplicationContext
             var userId = await _s.Sender.EnsureUserIdAsync(_stop.Token);
             var events = await _s.Api.GetWeekEventsAsync(DateOnly.FromDateTime(now.LocalDateTime), userId, _stop.Token);
             _serverWeek = events.Select(e => new Mark(e.Type, e.At)).ToList();
+            _ = RefreshActivitiesAsync();
             _ui.Post(_ => _today?.Push(), null);
         }
         catch (Exception ex) when (ex is ApiException or AuthException)
@@ -1158,7 +1177,9 @@ sealed class AgentContext : ApplicationContext
         _notifier.Show("target", $"🎯 Cumpliste las {target.TotalHours:0} horas de hoy",
             $"Llegaste a las {target.TotalHours:0}h a las {reachedAt.ToLocalTime():HH:mm} (entrada {day.FirstIn!.Value.ToLocalTime():HH:mm}). Este aviso se queda hasta que marques tu salida.",
             persistent: true, silent: false,
-            new ToastButton("Marcar salida", "ponctuel://checkout"), new ToastButton("Ver hoy", "ponctuel://status"));
+            Ts.Enabled && !Filled(today)
+                ? [new ToastButton("Marcar salida", "ponctuel://checkout"), new ToastButton("Revisar timesheet", "ponctuel://timesheet")]
+                : [new ToastButton("Marcar salida", "ponctuel://checkout"), new ToastButton("Ver hoy", "ponctuel://status")]);
     }
 
     /// <summary>
@@ -1236,6 +1257,7 @@ sealed class AgentContext : ApplicationContext
             return;
         }
         if (_serverWeek is null) _ = RefreshTrayFromServerAsync();
+        _ = RefreshActivitiesAsync();
         _today = new TodayWindow(Path.Combine(_s.Paths.Root, "webview-ui"), TodayData, TodayActionAsync);
         _today.FormClosed += (_, _) => _today = null;
         _today.Show();
@@ -1262,6 +1284,10 @@ sealed class AgentContext : ApplicationContext
                 _s.Config.Save(_s.Paths);
                 _s.Log.Write("SETTINGS", $"reuniones de Teams {(_s.Config.Witnesses.TeamsCountMeetings ? "suman" : "no suman")} a las horas válidas (vista de hoy)");
                 UpdateTray();
+                break;
+            case "settings": OpenSettings(); break;
+            default:
+                if (action.StartsWith("ts:")) await TimesheetActionAsync(action);
                 break;
         }
     }
@@ -1355,7 +1381,17 @@ sealed class AgentContext : ApplicationContext
             shadowWorked = _s.Config.DryRun ? Timesheet.Build(today, _s.Reports.LocalMarks(shadow: true), now).Worked.TotalMinutes : (double?)null,
             teams,
             alerts,
+            timesheet = TimesheetData(now),
+            weekView = WeekData(now),
+            openTab = TakeOpenTab(),
         };
+    }
+
+    string? TakeOpenTab()
+    {
+        var tab = _openTab;
+        _openTab = null;
+        return tab;
     }
 
     SettingsWindow? _settings;

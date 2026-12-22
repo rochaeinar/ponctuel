@@ -31,6 +31,7 @@ public sealed class PonctuelPaths
     public string Witness => Path.Combine(Root, "witness.jsonl");
     public string Gaps => Path.Combine(Root, "gaps.jsonl");
     public string TeamsPresence => Path.Combine(Root, "teams-presence.json");
+    public string TimesheetDrafts => Path.Combine(Root, "timesheet-drafts.json");
     public string Watchdog => Path.Combine(Root, "watchdog.json");
     public string WebView => Path.Combine(Root, "webview");
     public string Logs => Path.Combine(Root, "logs");

@@ -98,6 +98,45 @@ app.MapPost("/api/v1/events", async (HttpContext ctx) =>
 app.MapPost("/api/v1/events/manual", () =>
     Results.Json(new { error = new { code = 401, message = "Only administrators can create manual events", details = Array.Empty<string>() } }, statusCode: 401));
 
+// ---- Activities (timesheet). Like production (seen 2026-12-22): GET /api/v1/activities (the caller's activities, with
+// _id), GET /api/v1/users/{id}/projects (the dropdown) and PUT /api/v1/activities/{id}. POST and DELETE follow the same
+// REST convention (not verified against production yet). ----
+app.MapGet("/api/v1/activities", (HttpContext ctx) =>
+{
+    if (!backend.Authorized(ctx)) return Results.Unauthorized();
+    return Results.Json(new { data = backend.Activities().Where(a => a["userId"]!.GetValue<string>() == FakeBackend.UserId).ToList() });
+});
+app.MapGet("/api/v1/users/{userId}/projects", (HttpContext ctx, string userId) =>
+{
+    if (!backend.Authorized(ctx)) return Results.Unauthorized();
+    return Results.Json(new { data = new object[]
+    {
+        new { _id = "618e876d30eef30077e564d3", name = "Jalasoft S.R.L. cuenta analítica", isDefault = true },
+        new { _id = "6b231ce151dc28de36f782e0", name = "Staritas", isDefault = false },
+        new { _id = "61d4ad590ab4e8001d9cd9a9", name = "Front End", isDefault = false },
+    } });
+});
+app.MapPost("/api/v1/activities", async (HttpContext ctx) =>
+{
+    if (!backend.Authorized(ctx)) return Results.Unauthorized();
+    var body = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+    if (FakeBackend.InvalidActivity(body) is { } error) return Results.BadRequest(new { error });
+    return Results.Json(new { data = backend.SaveActivity(null, body!) });
+});
+app.MapPut("/api/v1/activities/{id}", async (HttpContext ctx, string id) =>
+{
+    if (!backend.Authorized(ctx)) return Results.Unauthorized();
+    var body = await JsonNode.ParseAsync(ctx.Request.Body) as JsonObject;
+    if (FakeBackend.InvalidActivity(body) is { } error) return Results.BadRequest(new { error });
+    var saved = backend.SaveActivity(id, body!);
+    return saved is null ? Results.NotFound(new { error = "activity not found" }) : Results.Json(new { data = saved });
+});
+app.MapDelete("/api/v1/activities/{id}", (HttpContext ctx, string id) =>
+{
+    if (!backend.Authorized(ctx)) return Results.Unauthorized();
+    return backend.DeleteActivity(id) ? Results.Json(new { data = new { _id = id } }) : Results.NotFound(new { error = "activity not found" });
+});
+
 // ---- Fake portal: emulates the SPA storing the oidc user in sessionStorage after login (exercises the WebView2 capture) ----
 app.MapGet("/", (HttpContext ctx) =>
 {
@@ -131,6 +170,9 @@ app.MapPost("/_fault", async (HttpContext ctx) =>
 });
 app.MapGet("/_events", () => Results.Json(backend.Events(FakeBackend.UserId)));
 app.MapDelete("/_reset", () => { backend.Reset(); return Results.Ok(); });
+
+// Like the real portal: any unknown route answers 200 with the web page (HTML), not a 404.
+app.MapFallback(() => Results.Content("<!doctype html><html><head><title>Ponctuel</title></head><body></body></html>", "text/html"));
 
 app.Run();
 
@@ -209,6 +251,45 @@ public sealed class FakeBackend
         return (JsonObject)ev.DeepClone();
     }
 
+    readonly ConcurrentDictionary<string, JsonObject> _activities = new();
+
+    public List<JsonObject> Activities() => _activities.Values.Select(a => (JsonObject)a.DeepClone()).ToList();
+
+    public static string? InvalidActivity(JsonObject? body)
+    {
+        if (body is null) return "body";
+        if (body["time"]?.GetValue<int>() is not > 0) return "time";
+        if (string.IsNullOrWhiteSpace(body["category"]?.GetValue<string>())) return "category";
+        if (body["project"]?["id"] is null) return "project";
+        return DateTimeOffset.TryParse(body["date"]?.GetValue<string>(), out _) ? null : "date";
+    }
+
+    /// <summary>Creates (id null) or replaces an activity; null when the id does not exist.</summary>
+    public JsonObject? SaveActivity(string? id, JsonObject body)
+    {
+        var now = DateTimeOffset.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'");
+        JsonObject? old = null;
+        if (id is not null && !_activities.TryGetValue(id, out old)) return null;
+        var saved = new JsonObject
+        {
+            ["project"] = body["project"]!.DeepClone(),
+            ["_id"] = id ?? Guid.NewGuid().ToString("N")[..24],
+            ["userId"] = UserId,
+            ["category"] = body["category"]!.GetValue<string>(),
+            ["comment"] = body["comment"]?.GetValue<string>() ?? "",
+            ["date"] = body["date"]!.GetValue<string>(),
+            ["time"] = body["time"]!.GetValue<int>(),
+            ["registeredBy"] = UserId,
+            ["createdAt"] = old?["createdAt"]?.GetValue<string>() ?? now,
+            ["updatedAt"] = now,
+            ["__version"] = (old?["__version"]?.GetValue<int>() ?? -1) + 1,
+        };
+        _activities[saved["_id"]!.GetValue<string>()] = saved;
+        return (JsonObject)saved.DeepClone();
+    }
+
+    public bool DeleteActivity(string id) => _activities.TryRemove(id, out _);
+
     public void SetFault(string mode, int count, string? path = null)
     {
         lock (_gate)
@@ -238,6 +319,7 @@ public sealed class FakeBackend
         lock (_gate)
         {
             _events.Clear();
+            _activities.Clear();
             _refresh.Clear();
             _access.Clear();
             _faultMode = "none";

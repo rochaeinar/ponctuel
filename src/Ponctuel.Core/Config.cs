@@ -136,6 +136,9 @@ public sealed class PonctuelConfig
 
     public WitnessSettings Witnesses { get; set; } = new();
 
+    /// <summary>Timesheet (activities) prefilled from /daily-status. Enabled = false hides it and silences its notifications.</summary>
+    public TimesheetSettings Timesheet { get; set; } = new();
+
 
 
     public string TokenEndpoint => Authority.TrimEnd('/') + "/protocol/openid-connect/token";
